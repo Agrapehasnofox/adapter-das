@@ -11,8 +11,8 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.mark.parametrize('candidate_mask', [False, True])
 def test_prefill_top512_preserves_multiblock_order(candidate_mask):
-    from hcu_adapter.kernels.indexer_prefill_candidates import select_masked_prefill_topk
-    from hcu_adapter.kernels.indexer_prefill_wide_topk import select_wide_prefill_topk
+    from hcu_adapter.kernels.indexer_prefill_candidates_triton import select_masked_prefill_topk
+    from hcu_adapter.kernels.indexer_prefill_wide_topk_triton import select_wide_prefill_topk
     from hcu_adapter.kernels.indexer_topk_post_triton import finish_topk
     from vllm.model_executor.kernels.attention.dsa.candidate_blocks import apply_candidate_mask
 
@@ -49,7 +49,7 @@ def test_prefill_top512_preserves_multiblock_order(candidate_mask):
 
 @pytest.mark.parametrize('page_size', [32, 64])
 def test_gather_584_byte_kv_matches_encoded_rows(page_size):
-    from hcu_adapter.kernels.dsv41_prefill_kv_gather import try_gather_compressed_prefill
+    from hcu_adapter.kernels.dsv41_prefill_kv_gather_triton import try_gather_compressed_prefill
 
     # Keep the oracle independent of a serving framework. The tail contains
     # raw BF16 bits and each 64-element FP8 block has one UE8M0 scale.
@@ -86,7 +86,7 @@ def test_gather_584_byte_kv_matches_encoded_rows(page_size):
 @pytest.mark.parametrize('rows', [257, 2049])
 def test_grouped_int8_projection_preserves_per_row_scale_and_order(rows):
     from lightop.quant import per_token_quant_int8
-    from hcu_adapter.kernels.dsv41_grouped_int8 import try_grouped_projection
+    from hcu_adapter.kernels.dsv41_grouped_int8_triton import try_grouped_projection
 
     generator = torch.Generator(device='cuda').manual_seed(3407)
     x = torch.randn((rows, 8, 4096), device='cuda', generator=generator, dtype=torch.bfloat16)
@@ -112,7 +112,7 @@ def test_grouped_int8_projection_preserves_per_row_scale_and_order(rows):
 
 @pytest.mark.parametrize("rows", [0, 1, 33, 513])
 def test_grouped_wo_a_matches_integer_reference(rows):
-    from hcu_adapter.kernels.dsv41_grouped_int8 import grouped_projection
+    from hcu_adapter.kernels.dsv41_grouped_int8_triton import grouped_projection
 
     generator = torch.Generator(device="cuda").manual_seed(77)
     groups, rank, width = 8, 1024, 4096
