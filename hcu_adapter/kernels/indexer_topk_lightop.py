@@ -93,6 +93,18 @@ def select_topk(logits, starts, ends, k, *, valid_lengths=None):
     uninitialized. Those prefixes use the native ragged Top512/1024/2048 ABI
     at any positive storage width and follow current device lengths on replay.
     """
+    indices = select_topk_candidates(logits, starts, ends, k, valid_lengths=valid_lengths)
+    if indices is None:
+        return None
+    rows, width = logits.shape
+    out = torch.empty_like(indices)
+    _topk_native_output[(rows,)](logits, indices, starts, ends, out,
+        width, logits.stride(0), k, num_warps=4)
+    return out
+
+
+def select_topk_candidates(logits, starts, ends, k, *, valid_lengths=None):
+    """Return absolute, unordered native candidates before output translation."""
     if (torch.version.hip is None or not logits.is_cuda or logits.ndim != 2
             or logits.dtype != torch.float32 or logits.stride(1) != 1
             or k not in ((512, 1024, 2048) if valid_lengths is not None else (512,))
@@ -122,7 +134,6 @@ def select_topk(logits, starts, ends, k, *, valid_lengths=None):
                if valid_lengths is None else valid_lengths)
     offsets = torch.empty_like(lengths)
     indices = torch.empty((rows, k), dtype=torch.int32, device=logits.device)
-    out = torch.empty_like(indices)
     if valid_lengths is None:
         _topk_native_scores[(rows, triton.cdiv(pitch, 4096))](
             logits, scores, lengths, offsets,
@@ -133,9 +144,7 @@ def select_topk(logits, starts, ends, k, *, valid_lengths=None):
             logits, lengths, scores, offsets,
             width, pitch, logits.stride(0), 4096, num_warps=4)
     topk_transform_ragged_v2(scores, lengths, out_offsets=offsets, out_indices=indices)
-    _topk_native_output[(rows,)](logits, indices, starts, ends, out,
-        width, logits.stride(0), k, num_warps=4)
-    return out
+    return indices
 
 
 @triton.jit

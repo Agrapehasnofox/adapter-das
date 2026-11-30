@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Grouped channel-INT8 output projection for cached gfx938 prefill."""
+"""Grouped channel-INT8 output projection for gfx938."""
 from functools import lru_cache
 
 import torch
@@ -11,22 +11,28 @@ from .indexer_topk_post_triton import _supported_device
 
 @triton.jit
 def _grouped_int8(codes, weight, row_scale, channel_scale, out, rows,
-                  pitch: tl.constexpr, bm: tl.constexpr, bn: tl.constexpr, bk: tl.constexpr):
+                  pitch: tl.constexpr, groups: tl.constexpr, rank: tl.constexpr,
+                  width: tl.constexpr, bm: tl.constexpr, bn: tl.constexpr, bk: tl.constexpr):
     m = tl.program_id(0) * bm + tl.arange(0, bm)
     n = tl.program_id(1) * bn + tl.arange(0, bn)
     group = tl.program_id(2)
     k = tl.arange(0, bk)
-    a = codes + (m[:, None] * 8 + group) * pitch + k[None, :]
-    b = weight + (group * 1024 + n[None, :]) * 4096 + k[:, None]
+    a = codes + (m[:, None] * groups + group) * pitch + k[None, :]
+    b = weight + (group * rank + n[None, :]) * width + k[:, None]
     acc = tl.full((bm, bn), 0, tl.int32)
-    for _ in range(4096 // bk):
-        acc = tl.dot(tl.load(a, m[:, None] < rows, other=0), tl.load(b), acc)
+    for tile in range(tl.cdiv(width, bk)):
+        live_k = (width % bk == 0) | (tile * bk + k < width)
+        live_n = (rank % bn == 0) | (n < rank)
+        av = tl.load(a, (m[:, None] < rows) & live_k[None, :], other=0)
+        bv = tl.load(b, live_k[:, None] & live_n[None, :], other=0)
+        acc = tl.dot(av, bv, acc)
         a += bk
         b += bk
-    xs = tl.load(row_scale + m * 8 + group, m < rows, other=0)
-    ws = tl.load(channel_scale + group * 1024 + n)
+    xs = tl.load(row_scale + m * groups + group, m < rows, other=0)
+    ws = tl.load(channel_scale + group * rank + n, (rank % bn == 0) | (n < rank), other=0)
     v = acc.to(tl.float32) * xs[:, None] * ws[None, :]
-    tl.store(out + (m[:, None] * 8 + group) * 1024 + n[None, :], v, m[:, None] < rows)
+    tl.store(out + (m[:, None] * groups + group) * rank + n[None, :], v,
+             (m[:, None] < rows) & ((rank % bn == 0) | (n < rank))[None, :])
 
 
 @lru_cache(maxsize=1)
@@ -40,6 +46,10 @@ def _quantizer():
                                                    'stride_xq', 'N', 'BLOCK']):
         return None
     return _per_token_quant_int8
+
+
+def supports_grouped_projection(device):
+    return device.type == 'cuda' and _supported_device(device.index)
 
 
 def try_grouped_projection(x, weight, scale):
@@ -63,6 +73,26 @@ def try_grouped_projection(x, weight, scale):
                           num_warps=8, num_stages=1)
     out = x.new_empty((rows, 8, 1024))
     _grouped_int8[(triton.cdiv(rows, 128), 4, 8)](
-        codes, weight, scales, scale, out, rows, pitch, 128, 256, 64,
+        codes, weight, scales, scale, out, rows, pitch, 8, 1024, 4096, 128, 256, 64,
         num_warps=8, matrix_instr_nonkdim=16)
     return out
+
+
+def grouped_projection(x, weight, scale):
+    from lightop.quant import per_token_quant_int8
+
+    rows, groups, width = x.shape
+    rank = weight.shape[0] // groups
+    result = x.new_empty((rows, groups, rank))
+    if rows:
+        codes, scales = per_token_quant_int8(x.reshape(rows * groups, width).contiguous())
+        # A full 32K-token PCP8 prefill step supplies 4096 rows per rank.
+        # Wider tiles reuse activations across more output channels on gfx938.
+        if rows >= 512 and (groups, rank, width) == (8, 1024, 4096) and _supported_device(x.device.index):
+            bm, bn, warps = 128, 256, 8
+        else:
+            bm, bn, warps = 32, 64, 4
+        _grouped_int8[(triton.cdiv(rows, bm), triton.cdiv(rank, bn), groups)](
+            codes, weight, scales, scale, result, rows, width, groups, rank, width, bm, bn, 64,
+            num_warps=warps)
+    return result

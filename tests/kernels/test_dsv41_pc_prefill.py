@@ -27,6 +27,10 @@ def test_prefill_top512_preserves_multiblock_order(candidate_mask):
     ends = torch.randint(1024, width, (rows,), generator=generator, device=device, dtype=torch.int32)
     ends[:4] = torch.tensor([0, 127, 512, width], device=device, dtype=torch.int32)
     starts = torch.zeros_like(ends)
+    if not candidate_mask:
+        starts[4::5] = 97
+        ends[4] = width + 9
+        scores.masked_fill_(torch.arange(width, device=device)[None, :] < starts[:, None], -float('inf'))
     scores.masked_fill_(torch.arange(width, device=device)[None, :] >= ends[:, None], -float('inf'))
     expected_scores = scores.clone()
     out = torch.empty((rows, 512), dtype=torch.int32, device=device)
@@ -68,6 +72,10 @@ def test_gather_584_byte_kv_matches_encoded_rows(page_size):
     lengths = torch.tensor([579, 513], device='cuda', dtype=torch.int32)
     out = torch.zeros((2, 584, 512), device='cuda', dtype=torch.bfloat16)
     assert try_gather_compressed_prefill(out, cache, lengths, table, page_size, 3, 579)
+    assert not try_gather_compressed_prefill(out, cache, lengths, table[:1], page_size, 3, 579)
+    assert not try_gather_compressed_prefill(out, cache, lengths, table[:, :1], page_size, 3, 579)
+    strided = cache.as_strided(cache.shape, (pitch, 0, 1))
+    assert not try_gather_compressed_prefill(out, strided, lengths, table, page_size, 3, 579)
     rows = expected[table.long()].reshape(2, -1, 512)
     for i, count in enumerate([579, 513]):
         assert torch.equal(out[i, 3:3 + count].view(torch.int16), rows[i, :count].view(torch.int16))
@@ -100,3 +108,31 @@ def test_grouped_int8_projection_preserves_per_row_scale_and_order(rows):
         accum = torch._int_mm(codes[selected, group].contiguous(), w.T)
         expected = (accum.float() * input_scales[selected, group] * ws).bfloat16()
         assert torch.equal(out[selected, group], expected)
+
+
+@pytest.mark.parametrize("rows", [0, 1, 33, 513])
+def test_grouped_wo_a_matches_integer_reference(rows):
+    from hcu_adapter.kernels.dsv41_grouped_int8 import grouped_projection
+
+    generator = torch.Generator(device="cuda").manual_seed(77)
+    groups, rank, width = 8, 1024, 4096
+    x = torch.randn(rows, groups, width, device="cuda", dtype=torch.bfloat16, generator=generator)
+    # Exact power-of-two scales keep values at half-integer ties independent
+    # of the GPU reciprocal approximation used by the activation quantizer.
+    x[:, :, 0] = 127
+    x *= (2.0 ** torch.arange(groups, device="cuda")).view(1, groups, 1)
+    x[:, 0].zero_()
+    weights = torch.randint(-127, 128, (groups * rank, width), device="cuda",
+                            dtype=torch.int8, generator=generator)
+    scales = torch.rand(groups * rank, 1, device="cuda", generator=generator) * 0.02
+    actual = grouped_projection(x, weights, scales)
+    assert actual.shape == (rows, groups, rank)
+    assert actual.dtype == torch.bfloat16
+    if rows:
+        cols = [0, rank // 2, rank - 1]
+        peak = x.float().abs().amax(-1, keepdim=True).clamp_min(1e-10)
+        codes = (x.float() * (127 / peak)).round().to(torch.int32)
+        w = weights.view(groups, rank, width)[:, cols].int()
+        accum = (codes.unsqueeze(2) * w).sum(-1, dtype=torch.int32)
+        expected = accum.float() * (peak / 127) * scales.view(groups, rank)[:, cols]
+        torch.testing.assert_close(actual[:, :, cols], expected.bfloat16(), rtol=0, atol=0)

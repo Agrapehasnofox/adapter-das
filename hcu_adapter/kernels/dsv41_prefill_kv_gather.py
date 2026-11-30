@@ -9,11 +9,11 @@ from .indexer_topk_post_triton import _supported_device
 
 @triton.jit(do_not_specialize=['cache', 'out'])
 def _gather_fp8_rows(out, cache, lengths, block_table, out_batch_stride, out_row_stride,
-                     page_stride, table_stride, offset, page_size: tl.constexpr,
+                     page_stride, table_stride, offset, max_len, page_size: tl.constexpr,
                      tile_rows: tl.constexpr):
     batch = tl.program_id(1)
     rows = tl.program_id(0) * tile_rows + tl.arange(0, tile_rows)
-    live = rows < tl.load(lengths + batch)
+    live = rows < tl.minimum(tl.load(lengths + batch), max_len)
     block = tl.load(block_table + batch * table_stride + rows // page_size, live, other=0)
     # Paged pools can exceed the ROCm 32-bit buffer offset limit.
     page = cache + block.to(tl.int64) * page_stride
@@ -37,18 +37,22 @@ def _gather_fp8_rows(out, cache, lengths, block_table, out_batch_stride, out_row
 
 def try_gather_compressed_prefill(out, cache, lengths, table, page_size, offset, max_len):
     if (max_len is None or max_len < 512 or lengths.numel() == 0
-            or cache.ndim != 3 or cache.shape[1:] != (page_size, 584)
+            or page_size <= 0 or cache.ndim != 3 or cache.shape[1:] != (page_size, 584)
+            or cache.stride(1) != 584 or cache.storage_offset() % 2 or cache.stride(0) % 2
             or cache.stride(-1) != 1 or cache.stride(0) < page_size * 584
             or cache.dtype != torch.uint8 or not cache.is_cuda
             or out.ndim != 3 or out.shape[0] != lengths.numel() or out.shape[-1] != 512
             or out.stride(-1) != 1 or out.dtype != torch.bfloat16
+            or out.stride(1) < 512 or (out.shape[0] > 1 and
+               out.stride(0) < (out.shape[1] - 1) * out.stride(1) + 512)
             or offset < 0 or offset + max_len > out.shape[1]
             or lengths.ndim != 1 or lengths.dtype != torch.int32 or not lengths.is_contiguous()
             or table.ndim != 2 or table.dtype != torch.int32 or table.stride(1) != 1
+            or table.shape[0] < lengths.numel() or table.shape[1] * page_size < max_len
             or any(t.device != cache.device for t in (out, lengths, table))
             or not _supported_device(cache.device.index)):
         return False
     _gather_fp8_rows[(triton.cdiv(max_len, 16), lengths.numel())](
         out, cache, lengths, table, out.stride(0), out.stride(1), cache.stride(0),
-        table.stride(0), offset, page_size, 16, num_warps=4)
+        table.stride(0), offset, max_len, page_size, 16, num_warps=4)
     return True

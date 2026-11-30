@@ -4,7 +4,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .indexer_topk_lightop import select_topk
+from .indexer_topk_lightop import select_topk_candidates
 from .indexer_topk_post_triton import finish_topk
 
 
@@ -20,10 +20,13 @@ def _unsorted_indices(logits, candidates, lengths, output, row_stride: tl.conste
     row = tl.program_id(0).to(tl.int64)
     lane = tl.arange(0, 1024)
     idx = tl.load(candidates + row * 1024 + lane)
-    value = tl.load(logits + row * row_stride + idx, idx >= 0, other=-float('inf'))
+    end = tl.load(lengths + row)
+    valid = (idx >= 0) & (idx < end)
+    value = tl.load(logits + row * row_stride + idx, valid, other=-float('inf'))
+    valid &= value != -float('inf')
     # For a tied boundary torch's multiblock gather emits lower source indices first.
     pair = (_radix_key(value).to(tl.uint64) << 32) | (0xffffffff - idx.to(tl.uint32)).to(tl.uint64)
-    ordered = tl.sort(tl.where(idx >= 0, pair, 0), descending=True)
+    ordered = tl.sort(tl.where(valid, pair, 0), descending=True)
     keys = (ordered >> 32).to(tl.uint32)
     source = (0xffffffff - ordered.to(tl.uint32)).to(tl.int32)
     cutoff = tl.max(tl.where(lane == 511, keys, 0))
@@ -33,7 +36,6 @@ def _unsorted_indices(logits, candidates, lengths, output, row_stride: tl.conste
     group = tl.where(strict, src64, tl.where((lane < 512) & (ordered != 0),
                                              (1 << 32) | src64, 0xffffffffffffffff))
     grouped = tl.sort(group)
-    end = tl.load(lengths + row)
     zero_cutoff = (cutoff == 0x80000000) | (cutoff == 0x7fffffff)
     truncated_ties = (cutoff == last) & (last != 0)
     strict_count = tl.sum(strict.to(tl.int32), axis=0)
@@ -82,14 +84,21 @@ def _unsorted_indices(logits, candidates, lengths, output, row_stride: tl.conste
 
 
 def select_wide_prefill_topk(logits, starts, lengths, out):
-    rows, width = logits.shape
-    if rows < 128 or width <= 32768 or out.shape != (rows, 512):
+    if logits.ndim != 2:
         return False
-    candidates = select_topk(logits, starts, lengths, 1024, valid_lengths=lengths)
+    rows, width = logits.shape
+    if (rows < 128 or not 32768 < width < 2**31 or out.shape != (rows, 512)
+            or out.dtype != torch.int32 or out.device != logits.device or out.is_neg()
+            or lengths.shape != (rows,) or lengths.dtype != torch.int32):
+        return False
+    # Native ragged TopK trusts these device lengths. Use absolute candidates
+    # here and translate against starts exactly once, in finish_topk.
+    bounded = lengths.clamp(0, width)
+    candidates = select_topk_candidates(logits, starts, lengths, 1024, valid_lengths=bounded)
     if candidates is None:
         return False
     idx = torch.empty((rows, 512), dtype=torch.int64, device=logits.device)
-    _unsorted_indices[(rows,)](logits, candidates, lengths, idx, logits.stride(0), num_warps=8)
+    _unsorted_indices[(rows,)](logits, candidates, bounded, idx, logits.stride(0), num_warps=8)
     values = logits.gather(1, idx.clamp_min(0)).masked_fill_(idx < 0, -float('inf'))
     scores, permutation = values.sort(dim=1, descending=True)
     result = finish_topk(scores, idx.gather(1, permutation), starts, lengths, 512, width)

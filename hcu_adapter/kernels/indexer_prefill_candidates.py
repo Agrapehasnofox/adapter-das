@@ -58,6 +58,8 @@ def _restore_indices(ordered, values, indices, lengths, output, stride: tl.const
 
 def select_masked_prefill_topk(logits, lengths, candidates, output, block_size):
     """Return False for layouts outside the checked wide-score prefill path."""
+    if logits.ndim != 2:
+        return False
     rows, width = logits.shape
     # Short batches can select a different tied-score ordering in torch.topk.
     if (rows < 128 or block_size != 8 or width <= 32768 or logits.dtype != torch.float32
@@ -66,7 +68,7 @@ def select_masked_prefill_topk(logits, lengths, candidates, output, block_size):
             or candidates.stride(1) != 1 or output.shape != (rows, 512)
             or output.stride(1) != 1 or output.dtype != torch.int32
             or lengths.shape != (rows,) or lengths.dtype != torch.int32
-            or not lengths.is_contiguous() or not rows
+            or not lengths.is_contiguous()
             or any(t.device != logits.device for t in (candidates, output, lengths))
             or not _supported_device(logits.device.index)):
         return False
