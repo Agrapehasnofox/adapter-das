@@ -54,7 +54,7 @@ HiSparse 构建 helper 必须按当前 checkout 的文件路径加载，不能�
 | 项 | 来源 | main 当前值 |
 |---|---|---|
 | 内核基线 | `sgl_kernel/version.py` 的 `__version__` | `0.0.0+hcu.dev0` |
-| adapter 基线 | `packaging/hcu-adapter/VERSION` | `0.5.22+hcu.1` |
+| adapter 基线 | `packaging/hcu-adapter/VERSION` | `0.0.0+hcu.dev0` |
 | 平台标签 | `dtk<DTK_VER>.torch<torch 主三段数字>` | `dtk2610.torch2130` |
 | 构建戳 | `git rev-parse --short=6 HEAD` + 当前时间 | `<YYMMDDHHMM>.g<commit6>` |
 
@@ -154,6 +154,10 @@ main 线的 nightly 由
 阶段执行，发布流程不重复）；`workflow_dispatch` 只构建并保留 artifact，
 不推 nightly。workflow 在 DTK 容器里先从 nightly 归档补装 python 侧唯一缺件
 `torch==2.13.0`（其余编译依赖由 build.sh 兜底补装），再跑
-`packaging/build.sh`（native 编译，架构取 `AMDGPU_TARGETS`）。打包上源统一由
-main 承担：release 线不自动上源，其 workflow 只在手动 `workflow_dispatch` 时
-按同一套 `DAS_BUILD_STAMP` 戳构建并保留 artifact，不做上传后版本改写。
+`packaging/build.sh`（native 编译，架构取 `AMDGPU_TARGETS`）。打包上源按线路
+各自承担：main 分支 push 上传 0.0.x；发版线（sglang 0.1.x / vllm 0.2.x）在
+各自分支 push 时上传对应线路的包。镜像侧
+[nightly-image.yml](../.github/workflows/nightly-image.yml) 同样从触发分支构建
+（`workflow_dispatch` 的 ref 即分支）：main 的 Dockerfile 钉 `0.0.0`（主线），
+发版分支自带只含本线路镜像的 workflow 副本，Dockerfile 钉线路具体版本（如
+`0.1.0`）。手动触发 wheel 构建只保留 artifact，不做上传后版本改写。
