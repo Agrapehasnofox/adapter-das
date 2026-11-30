@@ -59,6 +59,13 @@ def _topk_live_scores(X, Ends, Scores, Offsets,
 
 
 @triton.jit
+def _radix_key(value):
+    bits = value.to(tl.uint32, bitcast=True)
+    key = tl.where((bits & 0x80000000) != 0, ~bits, bits ^ 0x80000000)
+    return tl.where((bits & 0x7fffffff) > 0x7f800000, 0xffffffff, key).to(tl.uint32)
+
+
+@triton.jit
 def _topk_native_output(X, Indices, Starts, Ends, Out,
                         WIDTH: tl.constexpr, XROW: tl.constexpr,
                         K: tl.constexpr):
@@ -72,9 +79,7 @@ def _topk_native_output(X, Indices, Starts, Ends, Out,
         ordered = tl.sort(tl.where(invalid, 2147483647, idx), descending=False)
         result = tl.where(ordered == 2147483647, -1, ordered - start)
     else:
-        bits = value.to(tl.uint32, bitcast=True)
-        key = tl.where((bits & 0x80000000) != 0, ~bits, bits ^ 0x80000000)
-        key = tl.where((bits & 0x7fffffff) > 0x7f800000, 0xffffffff, key)
+        key = _radix_key(value)
         key = tl.where(invalid, 0, key).to(tl.uint32)
         # This installed Triton exposes scalar sort, but no key/value sort.
         # Keep the complete FP32 rank and int32 index in a uint64 sort key.
@@ -158,11 +163,9 @@ def _indexpool_top511_output(X, Indices, Lengths, Out,
     value = tl.load(X + row * XROW + idx.to(tl.int64), in_prefix,
                     other=-float('inf'))
     valid = in_prefix & (value != -float('inf'))
-    bits = value.to(tl.uint32, bitcast=True)
-    key = tl.where((bits & 0x80000000) != 0, ~bits, bits ^ 0x80000000)
-    # Match FP32 comparisons: signed zeros tie, and NaNs precede +inf.
-    key = tl.where((bits & 0x7fffffff) == 0, 0x80000000, key)
-    key = tl.where((bits & 0x7fffffff) > 0x7f800000, 0xffffffff, key).to(tl.uint32)
+    # IndexPool treats signed zeros as a tie.
+    key = _radix_key(value)
+    key = tl.where(key == 0x7fffffff, 0x80000000, key).to(tl.uint32)
     # Native output is unordered. Retain complete FP32 rank and choose lower
     # logical IDs at equal scores before dropping the worst of512 candidates.
     packed = (key.to(tl.uint64) << 32) | (~idx.to(tl.uint32)).to(tl.uint64)

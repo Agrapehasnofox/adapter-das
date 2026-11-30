@@ -4,15 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
-from .indexer_topk_lightop import select_topk_candidates
+from .indexer_topk_lightop import _radix_key, select_topk_candidates
 from .indexer_topk_post_triton import finish_topk
-
-
-@triton.jit
-def _radix_key(value):
-    bits = value.to(tl.uint32, bitcast=True)
-    key = tl.where((bits & 0x80000000) != 0, ~bits, bits ^ 0x80000000)
-    return tl.where(value != value, 0xffffffff, key).to(tl.uint32)
 
 
 @triton.jit
