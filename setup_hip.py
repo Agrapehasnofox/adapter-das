@@ -118,6 +118,7 @@ sources = [
     "csrc/elementwise/concat_mla_k_hcu.cu",
     "csrc/elementwise/copy.cu",
     "csrc/gemm/per_token_group_quant_8bit_hcu.cu",
+    "csrc/kvcacheio/transfer.cu",
 ]
 
 cxx_flags = ["-O3", "-w"]
