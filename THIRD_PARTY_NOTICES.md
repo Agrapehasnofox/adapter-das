@@ -51,7 +51,9 @@
   hip 头包含，逐字，出处见文件头注释；完整 utils.h 的 FP8 段 gfx942
   门控不兼容 gfx936，不引入）。
   同模式的历史逐字引入一并补登记：`csrc/attention/merge_attn_states.cu`、
-  `include/pytorch_extension_utils_rocm.h`。
+  `include/pytorch_extension_utils_rocm.h`；以及 `csrc/kvcacheio/transfer.cu`
+  （上游 `python/sglang/kernels/aot/csrc/kvcacheio/transfer.cu` 逐字引入，
+  仅指向最小 `WARP_SIZE` 节选 `include/kvcacheio_utils.h`）。
 - HYGON 修改：仅文件头加出处注释；构建经 `setup_hip.py -DUSE_ROCM=1`。
 
 ### sglang-das fork（Apache-2.0，sglang 衍生）
