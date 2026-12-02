@@ -72,8 +72,11 @@ def try_grouped_projection(x, weight, scale):
     quantize[(rows * 8,)](x, codes, scales, 4096, pitch, 4096, 4096,
                           num_warps=8, num_stages=1)
     out = x.new_empty((rows, 8, 1024))
-    _grouped_int8[(triton.cdiv(rows, 128), 4, 8)](
-        codes, weight, scales, scale, out, rows, pitch, 8, 1024, 4096, 128, 256, 64,
+    # For exactly one 128-row block, a narrower output tile increases
+    # parallelism and the longer reduction tile reduces loop iterations.
+    bn, bk = (128, 128) if rows == 128 else (256, 64)
+    _grouped_int8[(triton.cdiv(rows, 128), triton.cdiv(1024, bn), 8)](
+        codes, weight, scales, scale, out, rows, pitch, 8, 1024, 4096, 128, bn, bk,
         num_warps=8, matrix_instr_nonkdim=16)
     return out
 
