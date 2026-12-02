@@ -20,7 +20,9 @@ def supported(A, B, As, Bs, out_dtype, bias, architecture):
         return False
     m, k = A.shape
     n = B.shape[1]
-    if not m or not n or not k or k != B.shape[0] or k % 16 or n % 16:
+    if not m or not n or not k or k != B.shape[0]:
+        return False
+    if (architecture != 'gfx938' or A.dtype != torch.int8) and (k % 16 or n % 16):
         return False
     if not A.is_cuda or B.device != A.device or not A.is_contiguous() or not B.t().is_contiguous():
         return False

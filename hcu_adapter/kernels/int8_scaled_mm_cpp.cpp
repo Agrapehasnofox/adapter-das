@@ -29,7 +29,7 @@ struct State {
     hipblasLtMatmulPreference_t pref=nullptr;
     std::array<hipblasLtMatrixLayout_t,4> layouts{};
     hipblasLtMatmulAlgo_t algo{};
-    bool ready=false,rejected=false;
+    bool ready=false,rejected=false,tuned=false;
     State(int m,int n,int k) {
       try {
         check(hipblasLtCreate(&handle));
@@ -85,7 +85,7 @@ struct State {
                 auto& candidate=choices[i];
                 if(candidate.state==HIPBLAS_STATUS_SUCCESS && !candidate.workspaceSize &&
                    hipblaslt_ext::getSolutionNameFromAlgo(handle,candidate.algo)==saved_name) {
-                    algo=candidate.algo;ready=true;return;
+                    algo=candidate.algo;ready=true;tuned=true;return;
                 }
             }
         }
@@ -142,7 +142,7 @@ struct State {
                 const float elapsed=time(candidate.algo);
                 if(elapsed<best*.98f && elapsed<original*.95f) {best=elapsed;algo=candidate.algo;}
             }
-            ready=true;
+            ready=true;tuned=true;
             if(persist && !filename.empty()) {
                 const auto temporary=filename+"."+std::to_string(getpid())+".tmp";
                 std::ofstream output(temporary,std::ios::trunc);
@@ -180,7 +180,7 @@ extern "C" int hcu_int8_lt_run(int m,int n,int k,const void* a,const void* w,
         }
         State& state=*entry->second;state.scales(sa,sw);
         if(state.rejected)return 0;
-        if(!state.ready) {
+        if(!state.ready || (allow_tune==2 && !state.tuned)) {
             if(!allow_tune)return 0;
             const std::string filename=cache_directory && *cache_directory ?
                 std::string(cache_directory)+"/"+std::to_string(m)+"_"+

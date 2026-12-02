@@ -87,3 +87,30 @@ def test_former_legacy_failures_write_correct_results_and_replay(m, k):
     sa.mul_(.5)
     graph.replay()
     _independent(replayed[:, columns], a, w[columns], sa, sw[columns])
+
+
+@torch.inference_mode()
+def test_offline_plan_reloads_and_unknown_names_fall_back(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm, _library
+    args = _inputs(19, 192, 256)
+    lib = _library()
+    assert lib is not None
+    monkeypatch.setattr(lib, 'plan_root', tmp_path)
+
+    # Descriptors live per host thread. A new thread models a fresh process's
+    # cold descriptor cache without serializing any vendor algorithm object.
+    def fresh(tune=False):
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            return executor.submit(try_scaled_mm, *args, tune=tune).result()
+
+    _independent(fresh(tune=True), *args)
+    plans = list(tmp_path.glob('*/*.plan'))
+    assert len(plans) == 1
+    saved = plans[0].read_text()
+    assert saved.strip()
+    _independent(fresh(), *args)
+    assert plans[0].read_text() == saved
+    plans[0].write_text('unknown solution name\n')
+    _independent(fresh(), *args)
+    assert plans[0].read_text() == 'unknown solution name\n'
