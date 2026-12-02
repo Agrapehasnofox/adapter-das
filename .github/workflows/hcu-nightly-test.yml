@@ -25,6 +25,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: hcu-nightly-${{ github.repository }}
@@ -90,7 +91,25 @@ jobs:
           # 同一 run 内与 image job 同一 ref，镜像和被测代码同源
           persist-credentials: false
 
+      - name: Discover today's upstream interfaces and probe image wheels
+        id: daily_image_probe
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          up="$RUNNER_TEMP/sglang-daily-$GITHUB_RUN_ID"
+          git clone --quiet --depth 1 --branch "$SGLANG_REF" "$SGLANG_REPO_URL" "$up"
+          echo "HCU_DAILY_TREE=$up" >> "$GITHUB_ENV"
+          out="$GITHUB_WORKSPACE/results/daily-operator"
+          HCU_ADAPTER_HOST=none python3 tools/sglang_hcu_daily_verify.py discover \
+            --sglang "$up" --adapter "$GITHUB_WORKSPACE" --out "$out/discovery"
+          HCU_ADAPTER_HOST=none python3 tools/sglang_amd_test_inventory.py \
+            --sglang "$up" --out "$out/amd-test-inventory.json"
+          (cd / && HCU_ADAPTER_HOST=sglang PYTHONPATH="$up/python" \
+            python3 "$GITHUB_WORKSPACE/tools/sglang_hcu_daily_verify.py" probe \
+            --inventory "$out/discovery/discovery.json" --out "$out/image-wheel-probe.json")
+
       - name: reinstall adapter from source tree
+        id: install_daily_source_wheels
         run: |
           set -euo pipefail
           # 容器里 workspace 常以别的 uid 挂进来，git 操作会以 dubious ownership 失败
@@ -244,6 +263,38 @@ jobs:
           python3 -m pip install -q -c "$pin" pytest-xdist
           python3 -c 'import importlib.metadata as im, pytest; print("pytest", pytest.__version__, "+ pytest-xdist", im.version("pytest-xdist"))'
 
+      - name: Probe source wheels and write interface matrix
+        if: ${{ steps.daily_image_probe.outcome == 'success' && steps.install_daily_source_wheels.outcome == 'success' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          out="$GITHUB_WORKSPACE/results/daily-operator"
+          (cd / && HCU_ADAPTER_HOST=sglang PYTHONPATH="$HCU_DAILY_TREE/python" \
+            python3 "$GITHUB_WORKSPACE/tools/sglang_hcu_daily_verify.py" probe \
+            --inventory "$out/discovery/discovery.json" --out "$out/source-wheel-probe.json")
+          HCU_ADAPTER_HOST=none python3 tools/sglang_hcu_daily_verify.py compare \
+            --inventory "$out/discovery/discovery.json" \
+            --source-probe "$out/source-wheel-probe.json" \
+            --image-probe "$out/image-wheel-probe.json" \
+            --out "$out/compatibility-matrix.csv"
+          HCU_ADAPTER_HOST=none python3 tools/sglang_hcu_previous_artifact.py \
+            --out "$out/previous" > "$out/previous-fetch.json"
+          previous_args=()
+          if [ -f "$out/previous/discovery.json" ]; then
+            previous_args=(--previous "$out/previous/discovery.json")
+          fi
+          HCU_ADAPTER_HOST=none python3 tools/sglang_hcu_static_report.py \
+            --discovery "$out/discovery/discovery.json" \
+            --amd-tests "$out/amd-test-inventory.json" \
+            "${previous_args[@]}" \
+            --out "$out/static-discovery-report.md"
+          if [ -f "$out/previous/compatibility-matrix.csv" ]; then
+            HCU_ADAPTER_HOST=none python3 tools/sglang_hcu_daily_verify.py diff \
+              --previous "$out/previous/compatibility-matrix.csv" \
+              --current "$out/compatibility-matrix.csv" --out "$out/compatibility-diff.json"
+          fi
+
       - name: Seed cache
         run: |
           if [ -f "$HCU_CACHE_SEED" ]; then
@@ -262,6 +313,25 @@ jobs:
           tar -xf node-v24.18.0-linux-x64.tar.xz -C /opt
           export PATH="/opt/node-v24.18.0-linux-x64/bin:$PATH"
           bash ci/l1_gpu_gate.sh 0 --up-tree "$HCU_UP_TREE" 2>&1 | tee /tmp/l15_run.log
+
+      - name: Run AMD-registered operator files on HCU and write report
+        if: ${{ always() && steps.daily_image_probe.outcome == 'success' && steps.install_daily_source_wheels.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          out="$GITHUB_WORKSPACE/results/daily-operator"
+          HCU_ADAPTER_HOST=sglang python3 tools/sglang_hcu_amd_suite_run.py \
+            --inventory "$out/amd-test-inventory.json" --sglang "$HCU_DAILY_TREE" \
+            --out "$out/amd-source-single" --mode single --gpu 0 --platform-semantics hip \
+            > "$out/amd-suite-driver.log" 2>&1
+          HCU_ADAPTER_HOST=none python3 tools/sglang_hcu_amd_suite_report.py \
+            --results "$out/amd-source-single/results.json" \
+            --out "$out/amd-suite-report.md"
+          HCU_ADAPTER_HOST=none python3 tools/sglang_hcu_trace_summary.py \
+            --results "$out/amd-source-single/results.json" \
+            --out "$out/observed-python-calls.json"
+          echo "## Daily operator compatibility observation" >> "$GITHUB_STEP_SUMMARY"
+          echo "SGLang $(git -C "$HCU_DAILY_TREE" rev-parse HEAD); adapter $GITHUB_SHA." >> "$GITHUB_STEP_SUMMARY"
+          echo "See the L1.5 artifact for discovery, wheel comparison, per-file logs and coverage status." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Summarize L1.5 results
         id: summary
@@ -315,6 +385,15 @@ jobs:
             results/l15-manifest/
           if-no-files-found: ignore
           retention-days: 7
+
+      - name: Upload daily operator analysis
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hcu-daily-operator-${{ github.run_id }}-${{ github.run_attempt }}
+          path: results/daily-operator/
+          if-no-files-found: ignore
+          retention-days: 30
 
   vllm-lane:
     name: L1 vLLM host lane (bw1100-1card)
