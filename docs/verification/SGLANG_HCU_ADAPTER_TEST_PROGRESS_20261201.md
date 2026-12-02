@@ -55,7 +55,7 @@
 
 ## 5. 扩展上游单卡算子测试：90 个文件，两套 wheel 同一结果
 
-对当日 SGLang `test/registered/kernels/ops` 动态解析 `register_amd_ci`，找到 92 个文件、687 个 `test_*` 函数；其中 90 个单卡文件在两容器各执行一次，2 个多卡文件未纳入本批次。两套 wheel 的文件级摘要完全一致：**67 个文件退出 0、18 个文件退出 1、5 个文件退出 5**；参数化 pytest 用例各 **5448 passed、6613 failed、491 skipped**。退出 5 的文件仅跳过或未收集，不计通过。原始 `amd-{source,image}-single/results.json` 和逐文件日志/trace 已归档；源码批次 90 份 trace 从误落的 `/tmp` 复制后，另生成 `results-with-archived-traces.json`，原始 JSON 保留。
+对当日 SGLang `test/registered/kernels/ops` 动态解析 `register_amd_ci`，找到 92 个文件、687 个 `test_*` 函数；其中 90 个单卡文件在两容器各执行一次。两套 wheel 的单卡文件级摘要完全一致：**67 个文件退出 0、18 个文件退出 1、5 个文件退出 5**；参数化 pytest 用例各 **5448 passed、6613 failed、491 skipped**。退出 5 的文件仅跳过或未收集，不计通过。原始 `amd-{source,image}-single/results.json` 和逐文件日志/trace 已归档；源码批次 90 份 trace 从误落的 `/tmp` 复制后，另生成 `results-with-archived-traces.json`，原始 JSON 保留。另在两容器分别执行余下 2 个多卡注册文件，均为 **2 skipped**，没有算子执行：`test_all_reduce_mhc_hip.py` 要求 4 张 gfx950 GPU，`test_quick_allreduce_bf16_range.py` 要求至少 4 张受支持 ROCm GPU；本机为 gfx938。对应原始证据在 `amd-{source,image}-multi/results.json` 和同目录逐文件日志，不能把这些跳过计作兼容。
 
 逐文件 trace 汇总发现两套 wheel 均有 **19 个相同的 `sgl_kernel` Python 函数名被调用，调用次数也一致**，原始索引 `amd-{source,image}-observed-python-calls.json`。其中包含 `_row_parameter`、`_do_rmsnorm`、`_kernel_address` 等内部 helper，**19 不是独立算子数，也不是 19 项数值通过**。例如 `sgl_kernel.layernorm.rmsnorm` 各命中 4032 次，`sgl_kernel.moe.moe_align_block_size` 各 152 次，`sgl_kernel.sampling.top_k_renorm_prob` 各 24 次，`top_p_renorm_prob` 各 27 次；HiCache transfer wrapper 虽被调用，所属文件仍有失败。这些 trace 只证明 Python 层收到 HCU Tensor，未逐次证明 native/aiter/lightop 下层 tier 与返回值正确。
 

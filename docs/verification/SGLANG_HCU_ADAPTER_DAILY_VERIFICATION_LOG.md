@@ -432,4 +432,10 @@ docker exec -w /work/adapter-das -e HCU_ADAPTER_HOST=none yjl_adapter_ops_1130 \
 
 CI 设计：在卸载镜像原装 wheel 前 fresh clone 当日 SGLang 并生成 inventory、镜像 probe；复用现有 nightly 源码双 wheel 构建安装步骤后生成源码 probe/比较矩阵；L1.5 gate 后用 HCU 单卡逐文件跑当日 AMD 注册测试，生成日志、trace、Markdown；尝试读取前一次已完成运行的 artifact，缺历史时明确记录无基线；当前结果单独上传 `hcu-daily-operator-<run_id>-<attempt>` artifact，保留 30 天。测试失败不会被放宽容差或涂成通过；测试文件级失败与独立算子缺陷由报告分开说明。GitHub `schedule` 只读取默认分支，故新分支必须合入 `main` 才会每日执行，分支本身不能证明自动调度已生效。
 
-组织仓库写入仍是外部阻塞：当前 GitHub 连接身份 `yuanxiaotian123` 的 repo 元数据为 `push=false`，`create_branch` 对组织仓库返回 HTTP 403；本地 `git push -u origin feature/hcu-adapter-daily-verification-20261202` 也返回 `Permission to HYGON-AI/adapter-das.git denied to yuanxiaotian123` / HTTP 403。已在本地形成可审查提交，未推送到个人 fork，未宣称组织分支已存在。需由仓库管理员授予该身份写权限或提供已授权身份后，才能推组织分支；随后须通过 PR/合并使定时任务生效。
+组织仓库最初拒绝写入：GitHub 连接身份 `yuanxiaotian123` 的 repo 元数据为 `push=false`，`create_branch` 与本地 `git push` 均返回 HTTP 403。用户随后确认已授予写权限。重试本地 `git push -u origin feature/hcu-adapter-daily-verification-20261202` 成功；组织仓库分支 API 再次读取证实远端 commit 为 `8371d6e7828cb417c7fd01064730be0eb07e45a2`，与本地一致。GitHub 连接器创建 draft PR 仍返回 `Resource not accessible by integration` / HTTP 403；此权限与 Git push 凭据不同，分支已交付，但 PR 尚未创建、定时任务尚未合入默认分支，也尚无组织 runner 上的新 CI 执行结果。
+
+### 多卡注册文件补测与留证
+
+在两套 wheel 容器内以 `HCU_PLATFORM_SEMANTICS=hip`、`--mode multi --gpu 0,1,2,3,4,5,6,7` 运行同一份动态 AMD inventory。源码 wheel 命令为 `python3 tools/sglang_hcu_amd_suite_run.py --inventory results/daily-20261201/amd-test-inventory.json --sglang /work/sglang --out results/daily-20261201/amd-source-multi --mode multi --gpu 0,1,2,3,4,5,6,7`；镜像 wheel 使用相同脚本和 inventory、输出 `/tmp/amd-image-multi`。镜像容器第一次误传本地新版脚本才支持的 `--platform-semantics hip`，CLI 退出 2，未生成结果；改用环境变量后脚本运行完成。将镜像容器 `/tmp/amd-image-multi` 通过 `docker cp` 归档到宿主机同一 `results/daily-20261201/amd-image-multi`。
+
+两套各自的 `results.json` 均记录 2 文件退出码 0、pytest 各 `1 skipped`，trace 无实际调用。`test_all_reduce_mhc_hip.py:100` 跳过原因为需要 4 张 gfx950 GPU；`test_quick_allreduce_bf16_range.py:84` 跳过原因为需要至少 4 张受支持 ROCm GPU。当前 8 张 gfx938 不满足架构条件，因此这是**硬件未覆盖**，不能写为接口适配或失败。原始日志在 nmz108 `/public/home/yuanjl1/2026/1130_op_adapter-das/adapter-das-codex-cf9ca37/results/daily-20261201/amd-{source,image}-multi/`，后续须在支持的硬件上复测。
