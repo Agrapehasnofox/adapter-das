@@ -94,11 +94,12 @@ def test_unknown_host_site_stays_stock_in_auto_and_refuses_explicit(startup, cho
 
 @pytest.mark.parametrize('capturing', [False, True])
 @pytest.mark.parametrize('optimized', [False, True])
-def test_fp8_warmup_and_fallback_use_tensor_device(
-        startup, monkeypatch, capturing, optimized):
+@pytest.mark.parametrize('dtype', [torch.int8, torch.float8_e4m3fn])
+def test_scaled_mm_warmup_and_fallback_use_tensor_device(
+        startup, monkeypatch, capturing, optimized, dtype):
     """CPU ownership doubles, with opposite capture states on the two devices."""
     from contextlib import contextmanager
-    from hcu_adapter.kernels import fp8_scaled_mm_cpp, scaled_mm_lightop
+    from hcu_adapter.kernels import fp8_scaled_mm_cpp, int8_scaled_mm_cpp, scaled_mm_lightop
 
     module, _ = startup
     caller, owner = torch.device('cuda:0'), torch.device('cuda:1')
@@ -137,8 +138,9 @@ def test_fp8_warmup_and_fallback_use_tensor_device(
     monkeypatch.setattr(scaled_mm_lightop, 'supported', lambda *args: True)
     monkeypatch.setattr(scaled_mm_lightop, 'scaled_mm', native)
     monkeypatch.setattr(fp8_scaled_mm_cpp, 'try_scaled_mm', tuned)
+    monkeypatch.setattr(int8_scaled_mm_cpp, 'try_scaled_mm', tuned)
     assert bridge.install()
-    a = SimpleNamespace(device=owner, dtype=torch.float8_e4m3fn, shape=(7, 1024))
+    a = SimpleNamespace(device=owner, dtype=dtype, shape=(7, 1024))
     b = SimpleNamespace(shape=(1024, 1024), t=lambda: object())
     sa, sb = torch.ones(7, 1), torch.ones(1024, 1)
     for _ in range(2):
