@@ -151,6 +151,8 @@ python tools/l15_family_matrix.py run \
   真实 CUDAGraph replay，也不证明完整模型的压缩状态或数值正确。
   该社区 fixture 显式设置 `fused_compress=True`，因此验证的是融合路径；
   真实模型是否选用该路径须另取调用证据，不能据此排除未融合压缩链的问题。
+  sglang v1.0.0 起上游去掉了这三个方法上的 `skipUnless(is_hip())`，入口对
+  “无装饰器”形态直接执行原方法并要求其通过；其他装饰器仍视为漂移。
 - `mla-dsv41-unfused-pair-graph` 直接执行社区后端的未融合
   `_low_ratio_pair_partners`、真实 `CompressStatePool` 和原始
   `DeepseekV41Compressor.pool_pairs`。独立 CPU 历史保留每个逻辑 token，
