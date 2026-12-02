@@ -249,6 +249,14 @@ MoE 10、Quantization 10、Mamba 7。所有参数节点和上游 subTest 均通�
 graph 输出、存回残差和权重未被改写。此项验证指定数值路径，
 不替代 HF cast-before-multiply、vendor 档或整模型精度验收。
 
+2026-12-02 更正：Torch 档已按治理 3b-9 退出运行时梯，显式请求
+`HCU_FUSED_ADD_RMS_IMPL=torch` 直接报错（见
+`test_fused_add_torch_tier_retired_from_runtime`），本项只覆盖 Triton 的
+8 个参数节点。#152（2026-11-20）退役该档时未同步这里的参数化，此后本
+case 在每棵上游源码树上都失败（报错来自 adapter 自身，与上游树无关）；
+family lane 默认不在 CI 运行（`L15_FAMILY_MATRIX_MODE` 默认 off），所以
+未被发现。
+
 修复后的 Dense 家族正式运行 **4/4 PASS**，其中新增项的 8 个参数节点
 全部 setup/call/teardown 通过，无 skip/xfail、收集错误或超时；
 前后完整社区源码字节检查通过。另有 76 项 CPU 回归、25 项归一化文件
