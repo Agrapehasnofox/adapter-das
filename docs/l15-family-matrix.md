@@ -87,7 +87,10 @@ SHA256 `fb0d986dc83de401e352bb787677ccc241042dde68cf6a2876b15ca53521a55b`。
 
 ## 固定边界
 
-- 绑定社区 sglang v0.5.22 源码树；
+- 绑定社区 sglang 发布版源码树：矩阵默认绑定 v0.5.22
+  （`tests/manifests/l15_v0522.json`），v0.5.23 与 v1.0.0 各有一份绑定清单
+  （`l15_v0523.json`、`l15_v100.json`），其他版本的树用 `--upstream-manifest`
+  指定；绑定哈希取发布 tag 的 git blob 字节，不取本地检出的行尾；
 - adapter 优先进入 `PYTHONPATH`，不修改上游源码；
 - 恰好 1 张 HCU；
 - 无服务、无模型权重、无外部网络；
@@ -101,6 +104,10 @@ python tools/l15_family_matrix.py validate
 python tools/l15_family_matrix.py run \
   --up-tree "$HCU_UP_TREE" \
   --families dense,mla,moe,quantization,mamba \
+  --out results/l15-family-matrix/run.json
+# 非 v0.5.22 的源码树显式选择该版本的绑定清单
+python tools/l15_family_matrix.py run \
+  --up-tree "$HCU_UP_TREE" --upstream-manifest tests/manifests/l15_v100.json \
   --out results/l15-family-matrix/run.json
 ```
 
