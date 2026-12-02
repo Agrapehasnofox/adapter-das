@@ -52,6 +52,16 @@ def supports_grouped_projection(device):
     return device.type == 'cuda' and _supported_device(device.index)
 
 
+def _projection_tile(rows):
+    if rows <= 16:
+        return 16, 64, 256, 4
+    if 65 <= rows <= 128:
+        return 128, 128, 128, 8
+    if rows >= 512:
+        return 128, 256, 64, 8
+    return 32, 64, 64, 4
+
+
 def try_grouped_projection(x, weight, scale):
     if (not x.is_cuda or x.ndim != 3 or x.shape[1:] != (8, 4096)
             or not 128 <= x.shape[0] <= 16384 or not x.is_contiguous()
@@ -72,9 +82,10 @@ def try_grouped_projection(x, weight, scale):
     quantize[(rows * 8,)](x, codes, scales, 4096, pitch, 4096, 4096,
                           num_warps=8, num_stages=1)
     out = x.new_empty((rows, 8, 1024))
-    _grouped_int8[(triton.cdiv(rows, 128), 4, 8)](
-        codes, weight, scales, scale, out, rows, pitch, 8, 1024, 4096, 128, 256, 64,
-        num_warps=8, matrix_instr_nonkdim=16)
+    bm, bn, bk, warps = _projection_tile(rows) if rows <= 128 else (128, 256, 64, 8)
+    _grouped_int8[(triton.cdiv(rows, bm), triton.cdiv(1024, bn), 8)](
+        codes, weight, scales, scale, out, rows, pitch, 8, 1024, 4096, bm, bn, bk,
+        num_warps=warps, matrix_instr_nonkdim=16)
     return out
 
 
@@ -88,11 +99,11 @@ def grouped_projection(x, weight, scale):
         codes, scales = per_token_quant_int8(x.reshape(rows * groups, width).contiguous())
         # A full 32K-token PCP8 prefill step supplies 4096 rows per rank.
         # Wider tiles reuse activations across more output channels on gfx938.
-        if rows >= 512 and (groups, rank, width) == (8, 1024, 4096) and _supported_device(x.device.index):
-            bm, bn, warps = 128, 256, 8
+        if (groups, rank, width) == (8, 1024, 4096) and _supported_device(x.device.index):
+            bm, bn, bk, warps = _projection_tile(rows)
         else:
-            bm, bn, warps = 32, 64, 4
+            bm, bn, bk, warps = 32, 64, 64, 4
         _grouped_int8[(triton.cdiv(rows, bm), triton.cdiv(rank, bn), groups)](
-            codes, weight, scales, scale, result, rows, width, groups, rank, width, bm, bn, 64,
+            codes, weight, scales, scale, result, rows, width, groups, rank, width, bm, bn, bk,
             num_warps=warps)
     return result
