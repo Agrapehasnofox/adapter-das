@@ -61,6 +61,29 @@ def test_projection_and_lm_head_match_current_provider_exactly(m,n,k):
     sw=torch.rand(n,1,device='cuda')*.003
     ok,reference=hipblaslt_w8a8_channelwise_gemm(a,w,sa,sw,m,n,k,'NT',torch.bfloat16,None)
     assert ok
-    actual=try_scaled_mm(a,w,sa,sw)
+    actual=try_scaled_mm(a,w,sa,sw,tune=True)
     assert actual is not None
     torch.testing.assert_close(actual,reference.view(m,n),rtol=0,atol=0)
+
+
+@pytest.mark.parametrize('m', [112, 128])
+@pytest.mark.parametrize('k', [3072, 6144, 8192, 12288])
+@torch.inference_mode()
+def test_former_legacy_failures_write_correct_results_and_replay(m, k):
+    """Previously blacklisted geometries need an independent numerical oracle."""
+    from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm
+    torch.set_num_threads(2)
+    torch.manual_seed(m + k)
+    a, w, sa, sw = _inputs(m, 6144, k)
+    columns = [0, 3071, 6143]
+    actual = try_scaled_mm(a, w, sa, sw)
+    assert actual is not None
+    _independent(actual[:, columns], a, w[columns], sa, sw[columns])
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replayed = try_scaled_mm(a, w, sa, sw)
+    a.random_(-8, 9)
+    w.random_(-8, 9)
+    sa.mul_(.5)
+    graph.replay()
+    _independent(replayed[:, columns], a, w[columns], sa, sw[columns])

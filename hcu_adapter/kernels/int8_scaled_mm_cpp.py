@@ -64,20 +64,35 @@ def _load_library():
                 if result.returncode:raise RuntimeError('vendor extension compile failed')
                 built.replace(target)
     lib=ctypes.CDLL(str(target));fn=lib.hcu_int8_lt_run
-    fn.argtypes=[ctypes.c_int]*3+[ctypes.c_void_p]*6+[ctypes.c_int]
+    fn.argtypes=[ctypes.c_int]*3+[ctypes.c_void_p]*6+[ctypes.c_char_p,ctypes.c_int]
     fn.restype=ctypes.c_int
+    lib.plan_root=directory/'plans'
     return lib
+
+
+@lru_cache(maxsize=16)
+def _plan_directory(root, device):
+    properties=torch.cuda.get_device_properties(device)
+    architecture=str(getattr(properties,'gcnArchName','')).split(':')[0]
+    directory=root/(architecture+'_'+str(properties.multi_processor_count))
+    try:
+        directory.mkdir(parents=True,exist_ok=True)
+    except OSError:
+        return b''
+    return str(directory).encode()
 
 @lru_cache(maxsize=16)
 def _device_supported(device):
     properties=torch.cuda.get_device_properties(device)
     return str(getattr(properties,'gcnArchName','')).split(':')[0]=='gfx938'
 
-def try_scaled_mm(a,w,sa,sw):
+def try_scaled_mm(a,w,sa,sw,*,tune=False):
     """a[M,K], w[N,K], FP32 token/channel scales; output BF16 or None.
 
     Shape families are bounded by the vendor tile domain, never by one batch
     size or request length. Unseen capture shapes retain the original provider.
+    Pass tune=True only during independent offline tuning; serving reads its
+    cached solution or uses the current vendor default without benchmarking.
     """
     if (not a.is_cuda or a.dtype!=torch.int8 or w.dtype!=a.dtype
         or a.ndim!=2 or w.ndim!=2 or not a.is_contiguous() or not w.is_contiguous()
@@ -93,11 +108,15 @@ def try_scaled_mm(a,w,sa,sw):
     # Restore the caller even when the provider falls back or raises.
     with torch.cuda.device(a.device):
         capturing=torch.cuda.is_current_stream_capturing()
+        if tune and (capturing or torch.distributed.is_initialized()):
+            raise RuntimeError('INT8 tuning requires independent execution outside graph capture')
         if capturing and _library.cache_info().currsize==0:return None
         lib=_library()
         if lib is None:return None
+        directory=_plan_directory(lib.plan_root,a.device)
+        allow_tune=0 if capturing else (2 if tune else 1)
         out=torch.empty((m,n),device=a.device,dtype=torch.bfloat16)
         result=lib.hcu_int8_lt_run(m,n,k,a.data_ptr(),w.data_ptr(),sa.data_ptr(),sw.data_ptr(),
-            out.data_ptr(),torch.cuda.current_stream(a.device).cuda_stream,not capturing)
+            out.data_ptr(),torch.cuda.current_stream(a.device).cuda_stream,directory,allow_tune)
         if result<0:raise RuntimeError('INT8 vendor heuristic execution failed')
         return out if result else None

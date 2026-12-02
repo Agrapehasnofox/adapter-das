@@ -7,12 +7,14 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <tuple>
 #include <vector>
+#include <unistd.h>
 
 namespace {
 void check(hipblasStatus_t status) {
@@ -67,12 +69,30 @@ struct State {
         check(hipblasLtMatmul(handle,desc,&alpha,w,layouts[0],a,layouts[1],&beta,
             out,layouts[2],out,layouts[3],&selected,nullptr,0,stream));
     }
-    void tune(const void* a,const void* w,void* out,hipStream_t stream) {
+    void tune(const void* a,const void* w,void* out,hipStream_t stream,
+              const std::string& filename,bool persist) {
         std::array<hipblasLtMatmulHeuristicResult_t,256> choices{};int count=0;
         check(hipblasLtMatmulAlgoGetHeuristic(handle,desc,layouts[0],layouts[1],
             layouts[2],layouts[3],pref,choices.size(),choices.data(),&count));
         if(std::getenv("HCU_INT8_LT_DEBUG"))std::fprintf(stderr,"int8 choices=%d first-state=%d workspace=%zu\n",count,count?choices[0].state:-1,count?choices[0].workspaceSize:0);
         if(count==0 || choices[0].state!=HIPBLAS_STATUS_SUCCESS || choices[0].workspaceSize)return;
+        // A saved plan contains only a solution name. Re-admit it through this
+        // installed library's current heuristic list; never deserialize an algo.
+        std::ifstream saved(filename);
+        std::string saved_name;
+        if(std::getline(saved,saved_name)) {
+            for(int i=0;i<count;++i) {
+                auto& candidate=choices[i];
+                if(candidate.state==HIPBLAS_STATUS_SUCCESS && !candidate.workspaceSize &&
+                   hipblaslt_ext::getSolutionNameFromAlgo(handle,candidate.algo)==saved_name) {
+                    algo=candidate.algo;ready=true;return;
+                }
+            }
+        }
+        // Inference may create a plan but must never benchmark kernels on a
+        // stream participating in distributed execution. Offline tuning is
+        // explicitly requested by the caller and persists its selected name.
+        if(!persist) {algo=choices[0].algo;ready=true;return;}
         hipEvent_t begin=nullptr,end=nullptr;
         hipStream_t tuning_stream=nullptr;
         hip_check(hipEventCreate(&begin));hip_check(hipEventCreate(&end));
@@ -82,10 +102,14 @@ struct State {
             hip_check(hipStreamWaitEvent(tuning_stream,begin,0));
             auto time=[&](const hipblasLtMatmulAlgo_t& candidate) {
                 hipGraph_t graph=nullptr;hipGraphExec_t executable=nullptr;
-                hip_check(hipStreamBeginCapture(tuning_stream,hipStreamCaptureModeThreadLocal));
-                for(int i=0;i<16;++i)run(candidate,a,w,out,tuning_stream);
-                hip_check(hipStreamEndCapture(tuning_stream,&graph));
+                bool capturing=false;
                 try {
+                    hip_check(hipStreamBeginCapture(tuning_stream,hipStreamCaptureModeThreadLocal));
+                    capturing=true;
+                    for(int i=0;i<16;++i)run(candidate,a,w,out,tuning_stream);
+                    auto status=hipStreamEndCapture(tuning_stream,&graph);
+                    capturing=false;
+                    hip_check(status);
                     hip_check(hipGraphInstantiate(&executable,graph,nullptr,nullptr,0));
                     for(int i=0;i<3;++i)hip_check(hipGraphLaunch(executable,tuning_stream));
                 std::array<float,3> times{};
@@ -99,6 +123,7 @@ struct State {
                     hipGraphExecDestroy(executable);hipGraphDestroy(graph);
                     return times[1];
                 } catch(...) {
+                    if(capturing)hipStreamEndCapture(tuning_stream,&graph);
                     if(executable)hipGraphExecDestroy(executable);
                     if(graph)hipGraphDestroy(graph);
                     throw;
@@ -118,6 +143,14 @@ struct State {
                 if(elapsed<best*.98f && elapsed<original*.95f) {best=elapsed;algo=candidate.algo;}
             }
             ready=true;
+            if(persist && !filename.empty()) {
+                const auto temporary=filename+"."+std::to_string(getpid())+".tmp";
+                std::ofstream output(temporary,std::ios::trunc);
+                output<<hipblaslt_ext::getSolutionNameFromAlgo(handle,algo)<<'\n';
+                output.close();
+                if(output)std::rename(temporary.c_str(),filename.c_str());
+                else std::remove(temporary.c_str());
+            }
         } catch(...) {
             hipStreamDestroy(tuning_stream);hipEventDestroy(begin);hipEventDestroy(end);throw;
         }
@@ -134,7 +167,8 @@ thread_local std::map<Key,std::unique_ptr<State>> cache;
 
 // 0=fallback without touching output; 1=executed; negative=execution failure.
 extern "C" int hcu_int8_lt_run(int m,int n,int k,const void* a,const void* w,
-        const void* sa,const void* sw,void* out,void* raw_stream,int allow_tune) {
+        const void* sa,const void* sw,void* out,void* raw_stream,
+        const char* cache_directory,int allow_tune) {
     try {
         int device;hip_check(hipGetDevice(&device));
         auto stream=static_cast<hipStream_t>(raw_stream);
@@ -148,7 +182,10 @@ extern "C" int hcu_int8_lt_run(int m,int n,int k,const void* a,const void* w,
         if(state.rejected)return 0;
         if(!state.ready) {
             if(!allow_tune)return 0;
-            state.tune(a,w,out,stream);
+            const std::string filename=cache_directory && *cache_directory ?
+                std::string(cache_directory)+"/"+std::to_string(m)+"_"+
+                std::to_string(n)+"_"+std::to_string(k)+".plan" : "";
+            state.tune(a,w,out,stream,filename,allow_tune==2);
             if(!state.ready) {state.rejected=true;return 0;}
         }
         state.run(state.algo,a,w,out,stream);return 1;
