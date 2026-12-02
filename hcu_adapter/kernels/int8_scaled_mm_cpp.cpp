@@ -23,6 +23,23 @@ void check(hipblasStatus_t status) {
 void hip_check(hipError_t status) {
     if(status!=hipSuccess)throw std::runtime_error("HIP failure");
 }
+void save_plan(const std::string& filename,const std::string& solution) {
+    // Tuning threads may concurrently publish the same geometry. Each writes
+    // a fresh inode before atomically replacing the plan in the same directory.
+    auto temporary=filename+".XXXXXX";
+    const int fd=mkstemp(temporary.data());
+    if(fd<0)return;
+    auto* output=fdopen(fd,"w");
+    if(!output) {
+        close(fd);
+        std::remove(temporary.c_str());
+        return;
+    }
+    const bool written=std::fputs(solution.c_str(),output)>=0 && std::fputc('\n',output)!=EOF;
+    const bool closed=std::fclose(output)==0;
+    if(!written || !closed || std::rename(temporary.c_str(),filename.c_str())!=0)
+        std::remove(temporary.c_str());
+}
 struct State {
     hipblasLtHandle_t handle=nullptr;
     hipblasLtMatmulDesc_t desc=nullptr;
@@ -72,8 +89,10 @@ struct State {
     void tune(const void* a,const void* w,void* out,hipStream_t stream,
               const std::string& filename,bool persist) {
         std::array<hipblasLtMatmulHeuristicResult_t,256> choices{};int count=0;
-        check(hipblasLtMatmulAlgoGetHeuristic(handle,desc,layouts[0],layouts[1],
-            layouts[2],layouts[3],pref,choices.size(),choices.data(),&count));
+        const auto status=hipblasLtMatmulAlgoGetHeuristic(handle,desc,layouts[0],layouts[1],
+            layouts[2],layouts[3],pref,choices.size(),choices.data(),&count);
+        if(status==HIPBLAS_STATUS_NOT_SUPPORTED)return;
+        check(status);
         if(std::getenv("HCU_INT8_LT_DEBUG"))std::fprintf(stderr,"int8 choices=%d first-state=%d workspace=%zu\n",count,count?choices[0].state:-1,count?choices[0].workspaceSize:0);
         if(count==0 || choices[0].state!=HIPBLAS_STATUS_SUCCESS || choices[0].workspaceSize)return;
         // A saved plan contains only a solution name. Re-admit it through this
@@ -95,9 +114,9 @@ struct State {
         if(!persist) {algo=choices[0].algo;ready=true;return;}
         hipEvent_t begin=nullptr,end=nullptr;
         hipStream_t tuning_stream=nullptr;
-        hip_check(hipEventCreate(&begin));hip_check(hipEventCreate(&end));
-        hip_check(hipStreamCreateWithFlags(&tuning_stream,hipStreamNonBlocking));
         try {
+            hip_check(hipEventCreate(&begin));hip_check(hipEventCreate(&end));
+            hip_check(hipStreamCreateWithFlags(&tuning_stream,hipStreamNonBlocking));
             hip_check(hipEventRecord(begin,stream));
             hip_check(hipStreamWaitEvent(tuning_stream,begin,0));
             auto time=[&](const hipblasLtMatmulAlgo_t& candidate) {
@@ -143,16 +162,12 @@ struct State {
                 if(elapsed<best*.98f && elapsed<original*.95f) {best=elapsed;algo=candidate.algo;}
             }
             ready=true;tuned=true;
-            if(persist && !filename.empty()) {
-                const auto temporary=filename+"."+std::to_string(getpid())+".tmp";
-                std::ofstream output(temporary,std::ios::trunc);
-                output<<hipblaslt_ext::getSolutionNameFromAlgo(handle,algo)<<'\n';
-                output.close();
-                if(output)std::rename(temporary.c_str(),filename.c_str());
-                else std::remove(temporary.c_str());
-            }
+            if(!filename.empty())save_plan(filename,hipblaslt_ext::getSolutionNameFromAlgo(handle,algo));
         } catch(...) {
-            hipStreamDestroy(tuning_stream);hipEventDestroy(begin);hipEventDestroy(end);throw;
+            if(tuning_stream)hipStreamDestroy(tuning_stream);
+            if(begin)hipEventDestroy(begin);
+            if(end)hipEventDestroy(end);
+            throw;
         }
         hipStreamDestroy(tuning_stream);hipEventDestroy(begin);hipEventDestroy(end);
     }
