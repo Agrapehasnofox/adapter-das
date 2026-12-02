@@ -358,7 +358,8 @@ BACKEND_CATALOG = {
         "var": None,
         "summary": "MLA HiCache byte transfers through device pointer tables and pinned host memory",
         "backends": {
-            "triton": {"status": "candidate", "note": "Layer-first and page-first MLA transfers; model validation pending"},
+            "cpp": {"status": "candidate", "note": "Native AOT kvcacheio transfer.cu (upstream sgl-kernel) for layer-first and page-first MLA transfers"},
+            "triton": {"status": "candidate", "note": "Legacy byte-addressed Triton path retained in kvcacheio_triton.py"},
         },
     },
     "sglang_mla_sparse": {
