@@ -90,12 +90,14 @@ def test_readiness_gates_forward_an_explicit_binding(tmp_path, binding):
         result = subprocess.run(["bash", str(ROOT / "ci" / script), *(str(a) for a in arguments)],
                                 env=env, cwd=tmp_path, capture_output=True, text=True, timeout=30)
         assert result.returncode == 0, result.stderr
-        return result.stdout.removeprefix("PY3").split()
+        # The shim frames every argument: PY3 <arg> <arg> ...
+        return [word[1:-1] for word in result.stdout.removeprefix("PY3").split()]
 
     out15, out16 = str(tmp_path / "l15.json"), str(tmp_path / "l16.json")
     release = ["--upstream-manifest", "tests/manifests/l15_v100.json"] if binding else []
     assert capture("l15_readiness_gate.sh", "/up", out15) == [
-        "run", "--adapter-root", str(ROOT), "--up-tree", "/up", *release, "--out", out15]
+        "tools/l15_family_matrix.py", "run", "--adapter-root", str(ROOT),
+        "--up-tree", "/up", "--out", out15, *release]
     assert capture("l16_model_readiness_gate.sh", "/up", "/ckpt", out16) == [
         "-m", "tools.l16_model_readiness", "run", "--up-tree", "/up", "--out", out16,
         "--checkpoint", "/ckpt",
