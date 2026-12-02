@@ -145,6 +145,7 @@ def test_scaled_mm_warmup_and_fallback_use_tensor_device(
     sa, sb = torch.ones(7, 1), torch.ones(1024, 1)
     for _ in range(2):
         assert module.triton_scaled_mm(a, b, sa, sb, torch.bfloat16) == (
-            'optimized' if optimized else 'native')
+            'optimized' if optimized else ('official' if dtype == torch.int8 else 'native'))
         assert state['device'] == caller
-    assert state['native_calls'] == (0 if capturing else 1) + (0 if optimized else 2)
+    assert state['native_calls'] == (0 if dtype == torch.int8 else
+                                   (0 if capturing else 1) + (0 if optimized else 2))

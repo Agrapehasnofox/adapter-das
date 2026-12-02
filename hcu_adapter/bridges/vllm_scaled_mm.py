@@ -86,6 +86,17 @@ def install() -> bool:
         if supported(A, B, As, Bs, out_dtype, bias, architecture):
             # The vendor handle and capture predicate both follow the tensor device.
             with torch.cuda.device(A.device):
+                if A.dtype == torch.int8 and architecture == 'gfx938':
+                    if out_dtype == torch.bfloat16 and bias is None:
+                        sa = As.reshape(-1, 1).expand(A.shape[0], 1).contiguous()
+                        sb = Bs.reshape(-1, 1).expand(B.shape[1], 1).contiguous()
+                        optimized = try_int8_scaled_mm(A, B.t(), sa, sb)
+                        if optimized is not None:
+                            return optimized
+                    # Never enter the installed legacy INT8 dispatch on a miss:
+                    # it can report success with unwritten output. Qualification
+                    # and official fallback cover all shapes without a blacklist.
+                    return original(A, B, As, Bs, out_dtype, bias)
                 # The vendor lazily creates a per-device handle. Keep this eager
                 # initialization even when every warmup call takes the tuned path:
                 # an unseen graph shape must be able to use the original fallback.
@@ -93,12 +104,10 @@ def install() -> bool:
                         and not torch.cuda.is_current_stream_capturing()):
                     scaled_mm(A, B, As, Bs, out_dtype, bias, gemm=vendor)
                     native_warmed_devices.add(A.device)
-                if (A.dtype in (torch.int8, torch.float8_e4m3fn)
-                        and out_dtype == torch.bfloat16 and bias is None):
+                if A.dtype == torch.float8_e4m3fn and out_dtype == torch.bfloat16 and bias is None:
                     sa = As.reshape(-1, 1).expand(A.shape[0], 1).contiguous()
                     sb = Bs.reshape(-1, 1).expand(B.shape[1], 1).contiguous()
-                    provider = try_int8_scaled_mm if A.dtype == torch.int8 else try_scaled_mm
-                    optimized = provider(A, B.t(), sa, sb)
+                    optimized = try_scaled_mm(A, B.t(), sa, sb)
                     if optimized is not None:
                         return optimized
                 return scaled_mm(A, B, As, Bs, out_dtype, bias, gemm=vendor)
