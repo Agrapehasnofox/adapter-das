@@ -305,6 +305,23 @@ def test_out_of_tree_symlink_is_refused(source, tmp_path):
         bridge.prepare(root, tmp_path / "cache")
 
 
+def test_nongit_kernels_root_confines_aot_symlink(tmp_path):
+    """Non-git/installed v1.0.0 trees confine jit->aot symlinks to sglang/kernels."""
+    kernels = tmp_path / "sglang" / "kernels"
+    jit_root = kernels / "jit"
+    aot_hdr = kernels / "aot" / "include" / "sgl_kernel" / "quantization" / "gguf" / "device_compat.cuh"
+    jit_root.mkdir(parents=True)
+    aot_hdr.parent.mkdir(parents=True)
+    (kernels / "__init__.py").write_text("", encoding="utf-8")
+    aot_hdr.write_text("// header\n", encoding="utf-8")
+
+    community = bridge._community_root(jit_root)
+    assert community == kernels
+    assert community in aot_hdr.resolve().parents
+    outside = tmp_path / "outside.h"
+    assert community not in outside.resolve().parents
+
+
 class _SpecCaptured(Exception):
     pass
 

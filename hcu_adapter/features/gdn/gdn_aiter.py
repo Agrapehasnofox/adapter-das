@@ -216,7 +216,7 @@ _VERIFY_REQUIRED = frozenset((
 ))
 _VERIFY_UNSUPPORTED = (
     "cache_ring", "match_cutedsl_decode", "replayssm_rawv", "replayssm_rawk",
-    "replayssm_g", "replayssm_beta",
+    "replayssm_g", "replayssm_beta", "ring_indices",
 )
 
 
@@ -435,16 +435,31 @@ def _bind_target_verify_aiter(function, vendor, torch, *, policy="aiter"):
     return function
 
 
+def _import_fused_sigmoid_gating_recurrent():
+    # sglang v1.0.0 moved fused_sigmoid_gating_recurrent from attention.fla to
+    # attention.linear; keep both paths for v0.5.22/v0.5.23 backward compat.
+    # 替代档: 宿主 linear/fla sigmoid-gating 面（target-verify 对拍与回退的契约锚）
+    try:
+        from sglang.kernels.ops.attention.linear import (  # 替代档: 宿主 linear sigmoid-gating 面
+            fused_sigmoid_gating_recurrent as face,
+        )
+        return face
+    except ImportError:
+        from sglang.kernels.ops.attention.fla import (  # 替代档: 宿主 fla sigmoid-gating 面
+            fused_sigmoid_gating_recurrent as face,
+        )
+        return face
+
+
 def _load_target_verify_providers():
     import torch
     if torch.version.hip is None:
         return None
-    # 替代档: 宿主 fla sigmoid-gating 面（target-verify 对拍与回退的契约锚）
-    from sglang.kernels.ops.attention.fla import fused_sigmoid_gating_recurrent as face
+    face = _import_fused_sigmoid_gating_recurrent()
     from aiter.ops.triton.fla.fused_sigmoid_gating_recurrent import (
         fused_sigmoid_gating_delta_rule_update as vendor,
     )
-    return torch, face.fused_sigmoid_gating_delta_rule_update, vendor
+    return torch, face.fused_sigmoid_gating_delta_rule_update, vendor, face.__name__
 
 
 def _install_target_verify_aiter():
@@ -465,7 +480,11 @@ def _install_target_verify_aiter():
         providers = _load_target_verify_providers()
         if providers is None:
             return
-        torch, function, vendor = providers
+        if len(providers) == 4:
+            torch, function, vendor, face_module = providers
+        else:
+            torch, function, vendor = providers
+            face_module = "sglang.kernels.ops.attention.fla.fused_sigmoid_gating_recurrent"
         _bind_target_verify_aiter(function, vendor, torch, policy=mode)
     except (ImportError, OSError, AttributeError, RuntimeError, TypeError, ValueError):
         if mode == "aiter":
@@ -476,8 +495,7 @@ def _install_target_verify_aiter():
     from hcu_adapter.infra import registry
     registry.register(
         "linear_attn_gdn_verify", vendor,
-        target=("sglang.kernels.ops.attention.fla.fused_sigmoid_gating_recurrent."
-                "fused_sigmoid_gating_delta_rule_update"),
+        target=f"{face_module}.fused_sigmoid_gating_delta_rule_update",
         mechanism=registry.MECH_REBIND,
         detail="policy=" + mode + "; BF16 target_verify; FP32 state/snapshots; "
                "auto admits qualified gfx936/gfx938, TP2 H8/HV24 draft4; no fixed batch ceiling; "
