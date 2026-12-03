@@ -86,27 +86,48 @@ def _install_fwd_h_aiter(registry):
 
     _orig_fwd_h = _cdh.chunk_gated_delta_rule_fwd_h
 
+    def _upstream_fallback(
+        k, w, u, g, gk, initial_state, initial_state_indices,
+        save_new_value, cu_seqlens, chunk_indices, use_exp2,
+        inplace_update, track_state, track_chunk_idx, chunk_offsets,
+    ):
+        return _orig_fwd_h(
+            k=k, w=w, u=u, g=g, gk=gk, initial_state=initial_state,
+            initial_state_indices=initial_state_indices,
+            save_new_value=save_new_value, cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices, use_exp2=use_exp2,
+            inplace_update=inplace_update, track_state=track_state,
+            track_chunk_idx=track_chunk_idx, chunk_offsets=chunk_offsets,
+        )
+
     def chunk_gated_delta_rule_fwd_h(
         k, w, u, g=None, gk=None, initial_state=None,
         initial_state_indices=None, save_new_value=True,
         cu_seqlens=None, chunk_indices=None, use_exp2=False,
         inplace_update=True, track_state=None, track_chunk_idx=None,
+        chunk_offsets=None,
     ):
-        # aiter instantiates K=V=128 BT=64 (the GDN production shape);
-        # anything else keeps the upstream triton kernel.
+        # chunk_offsets is the static per-sequence chunk table a CUDA-graph
+        # captured prefill builds (sglang v1.0.0 gdn_prefill_graph.py). It must
+        # reach the aiter kernel: left unset, the kernel rebuilds the table
+        # from cu_seqlens through a tensor cache and replays capture-time
+        # values. Eager callers pass None on every release, where the kernel
+        # derives the table exactly as upstream does.
         if gk is not None or track_state is not None or use_exp2:
-            return _orig_fwd_h(
+            return _upstream_fallback(
                 k, w, u, g, gk, initial_state, initial_state_indices,
                 save_new_value, cu_seqlens, chunk_indices, use_exp2,
-                inplace_update, track_state, track_chunk_idx,
+                inplace_update, track_state, track_chunk_idx, chunk_offsets,
             )
         B, T, Hg, K = k.shape
         H, V = u.shape[-2], u.shape[-1]
+        # aiter instantiates K=V=128 BT=64 (the GDN production shape);
+        # anything else keeps the upstream triton kernel.
         if K != 128 or V != 128:
-            return _orig_fwd_h(
+            return _upstream_fallback(
                 k, w, u, g, gk, initial_state, initial_state_indices,
                 save_new_value, cu_seqlens, chunk_indices, use_exp2,
-                inplace_update, track_state, track_chunk_idx,
+                inplace_update, track_state, track_chunk_idx, chunk_offsets,
             )
         import aiter.ops.fla as _afla
 
@@ -135,6 +156,7 @@ def _install_fwd_h_aiter(registry):
             save_new_value=save_new_value,
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
+            chunk_offsets=chunk_offsets,
             transpose_state_layout=True,
         )
         if valid_mask is not None:
