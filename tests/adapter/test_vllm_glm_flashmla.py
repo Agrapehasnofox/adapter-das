@@ -21,14 +21,15 @@ def config(backend="FLASHMLA_SPARSE", model_type="glm_moe_dsa"):
     )
 
 
-def test_only_matching_glm_uses_packaged_flashmla_route(monkeypatch):
+@pytest.mark.parametrize("arch", ["gfx936", "gfx938"])
+def test_only_matching_glm_uses_packaged_flashmla_route(monkeypatch, arch):
     calls = []
     monkeypatch.setattr(glm_flashmla, "_require_provider", lambda: calls.append("provider"))
     monkeypatch.delenv("VLLM_DISABLE_COMPILE_CACHE", raising=False)
     cfg = config()
     original = cfg.model_config.hf_config
     cfg.compilation_config.inductor_compile_config["combo_kernels"] = True
-    glm_flashmla.configure(cfg, "gfx936")
+    glm_flashmla.configure(cfg, arch)
     assert cfg.model_config.hf_config.architectures == [glm_flashmla.ARCH]
     assert original.architectures == ["GlmMoeDsaForCausalLM"]
     assert cfg.model_config.hf_config is cfg.model_config.hf_text_config
@@ -39,9 +40,9 @@ def test_only_matching_glm_uses_packaged_flashmla_route(monkeypatch):
 
 
 @pytest.mark.parametrize("arch,backend,model", [
-    ("gfx938", "FLASHMLA_SPARSE", "glm_moe_dsa"),
+    ("gfx92a", "FLASHMLA_SPARSE", "glm_moe_dsa"),
     ("gfx936", "ROCM_AITER_MLA_SPARSE", "glm_moe_dsa"),
-    ("gfx936", "FLASHMLA_SPARSE", "deepseek_v32"),
+    ("gfx938", "FLASHMLA_SPARSE", "deepseek_v32"),
 ])
 def test_other_deployments_keep_original_architecture(monkeypatch, arch, backend, model):
     monkeypatch.setattr(glm_flashmla, "_require_provider", lambda: pytest.fail("unexpected probe"))

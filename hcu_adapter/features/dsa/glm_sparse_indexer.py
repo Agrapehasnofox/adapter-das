@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""FP8 DSA indexer for the GLM FlashMLA deployment on gfx936."""
+"""FP8 DSA indexer for the GLM FlashMLA deployment."""
 import inspect
 import logging
 
@@ -125,7 +125,7 @@ def _register(dispatch_key):
         fake_impl=fake, dispatch_key=dispatch_key,
     )
     _registered = forward
-    logger.info("GLM-5.2 gfx936 DSA uses Core FP8 prefill and Adapter SHUFFLE Triton decode")
+    logger.info("GLM-5.2 DSA uses Core FP8 prefill and Adapter SHUFFLE Triton decode")
     return _registered
 
 

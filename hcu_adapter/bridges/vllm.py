@@ -660,10 +660,11 @@ def hcu_runtime_plugin() -> None:
         install_sparse_indexer()
         from hcu_adapter.bridges.vllm_sparse_flashmla import install as install_sparse_flashmla
 
-        if install_sparse_flashmla() and detect_hcu().architecture == "gfx936":
-            from hcu_adapter.features.dsa.glm_flashmla import register_model
+        if install_sparse_flashmla():
+            from hcu_adapter.features.dsa.glm_flashmla import SUPPORTED_ARCHES, register_model
 
-            register_model()
+            if detect_hcu().architecture in SUPPORTED_ARCHES:
+                register_model()
         from hcu_adapter.bridges.vllm_flashmla import install as install_flashmla_prefill
 
         install_flashmla_prefill()
