@@ -374,3 +374,18 @@ def test_cache_dtype_abi_wrong_default_refused_before_rebind(setup, monkeypatch)
         bridge.install()
     assert target.rocm_sparse_attn_prefill is changed
     assert registry.get(bridge.OP) is None
+
+
+@pytest.mark.parametrize("query_len,expected_lengths", [(1, [66, 11]), (4, [63, 64, 65, 66, 8, 9, 10, 11])])
+def test_dense_e5m2_flattens_mtp_as_single_query_rows(query_len, expected_lengths):
+    import torch
+
+    from hcu_adapter.kernels.vllm_dense_flashmla_dtk import expand_decode_rows
+
+    block_table = torch.tensor([[10, 11], [20, 21]], dtype=torch.int32)
+    seq_lens = torch.tensor([66, 11], dtype=torch.int32)
+    blocks, lengths = expand_decode_rows(block_table, seq_lens, query_len)
+    assert lengths.tolist() == expected_lengths
+    assert blocks.tolist() == [[10, 11]] * query_len + [[20, 21]] * query_len
+    assert lengths.dtype == seq_lens.dtype
+    assert blocks.is_contiguous()

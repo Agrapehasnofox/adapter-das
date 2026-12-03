@@ -548,6 +548,16 @@ def _hcu_platform_class() -> type:
                 _require_flash_capability()
                 # The owner publishes via vLLM's public backend registry.
                 # Official ROCm selection owns class lookup and validation.
+            if (
+                selected_backend == AttentionBackendEnum.FLASHMLA
+                and uses_mla
+                and not uses_sparse
+                and attn_selector_config.kv_cache_dtype == "fp8_e5m2"
+                and detect_hcu().architecture == "gfx936"
+            ):
+                from hcu_adapter.kernels.vllm_dense_flashmla_dtk import register_backend
+
+                register_backend()
             if selected_backend == AttentionBackendEnum.FLASHMLA_SPARSE:
                 from hcu_adapter.bridges.vllm_sparse_flashmla import require_available
 

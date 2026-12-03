@@ -1,0 +1,170 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+"""DTK dense E5M2 FlashMLA for the vLLM 0.33 ROCm backend registry."""
+
+from dataclasses import dataclass
+
+import torch
+
+from flash_mla.flash_mla_interface import (
+    flash_mla_with_kvcache_quantization,
+    get_mla_decoding_metadata_dense_fp8,
+)
+from vllm.model_executor.layers.attention.mla_attention import (
+    MLACommonDecodeMetadata,
+    MLACommonImpl,
+    MLACommonMetadata,
+    MLACommonMetadataBuilder,
+    QueryLenSupport,
+)
+from vllm.v1.attention.backend import AttentionCGSupport
+from vllm.v1.attention.backends.mla.flashmla import FlashMLABackend
+
+BACKEND = (
+    'hcu_adapter.kernels.vllm_dense_flashmla_dtk.HcuDenseFlashMLABackend'
+)
+
+
+def register_backend():
+    from vllm.v1.attention.backends import registry
+
+    backend = registry.AttentionBackendEnum.FLASHMLA
+    if backend.is_overridden():
+        if backend.get_path() != BACKEND:
+            raise RuntimeError('FLASHMLA already has a different backend owner')
+        return
+    registry.register_backend(backend, BACKEND)
+
+
+def expand_decode_rows(block_table, seq_lens, query_len):
+    if query_len == 1:
+        return block_table, seq_lens
+    offsets = torch.arange(
+        query_len - 1, -1, -1, dtype=seq_lens.dtype, device=seq_lens.device
+    )
+    lengths = (seq_lens[:, None] - offsets).clamp_min_(0).reshape(-1)
+    return block_table.repeat_interleave(query_len, dim=0), lengths
+
+
+@dataclass
+class DenseDecodeMetadata(MLACommonDecodeMetadata):
+    tile_scheduler_metadata: torch.Tensor
+    num_splits: torch.Tensor
+
+
+class DenseMetadataBuilder(
+    MLACommonMetadataBuilder[MLACommonMetadata[DenseDecodeMetadata]]
+):
+    _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
+    query_len_support = QueryLenSupport.UNIFORM
+
+    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+        super().__init__(
+            kv_cache_spec, layer_names, vllm_config, device, MLACommonMetadata
+        )
+        self.num_q_heads = vllm_config.model_config.get_num_attention_heads(
+            vllm_config.parallel_config
+        )
+        self.graph_buffers = None
+        if self.compilation_config.cudagraph_mode.has_full_cudagraphs():
+            scheduler = vllm_config.scheduler_config
+            max_rows = min(
+                scheduler.max_num_batched_tokens,
+                scheduler.max_num_seqs * self.reorder_batch_threshold,
+            )
+            block_size = kv_cache_spec.block_size
+            max_len = vllm_config.model_config.max_model_len
+            max_blocks = (max_len + block_size - 1) // block_size
+            lengths = torch.full((max_rows,), max_len, dtype=torch.int32, device=device)
+            tile, splits = get_mla_decoding_metadata_dense_fp8(
+                lengths, self.num_q_heads, 1
+            )
+            self.graph_buffers = (
+                torch.empty(max_rows * max_blocks, dtype=torch.int32, device=device),
+                lengths,
+                tile,
+                splits,
+            )
+
+    def _build_decode(
+        self, block_table_tensor, seq_lens_device, max_seq_len,
+        query_start_loc_cpu, query_start_loc_device, num_decode_tokens,
+        max_query_len, dcp_tot_seq_lens_device,
+    ):
+        query_len = int(query_start_loc_cpu.diff().max().item())
+        blocks, lengths = expand_decode_rows(
+            block_table_tensor, seq_lens_device, query_len
+        )
+        tile, splits = get_mla_decoding_metadata_dense_fp8(
+            lengths, self.num_q_heads, 1
+        )
+        if self.graph_buffers is not None:
+            copies = []
+            for buffer, value in zip(
+                self.graph_buffers, (blocks, lengths, tile, splits), strict=True
+            ):
+                if value.numel() > buffer.numel():
+                    raise RuntimeError('Dense FlashMLA Graph metadata capacity exceeded')
+                stable = buffer.view(-1)[: value.numel()].view(value.shape)
+                stable.copy_(value)
+                copies.append(stable)
+            blocks, lengths, tile, splits = copies
+        return DenseDecodeMetadata(
+            block_table=blocks,
+            seq_lens=lengths,
+            dcp_tot_seq_lens=None,
+            tile_scheduler_metadata=tile,
+            num_splits=splits,
+        )
+
+
+class DenseE5M2Impl(MLACommonImpl[MLACommonMetadata[DenseDecodeMetadata]]):
+    supports_dcp = False
+    supports_pcp = False
+    can_return_lse_for_decode = True
+
+    def forward_mqa(self, q, kv_c_and_k_pe_cache, attn_metadata, layer):
+        decode = attn_metadata.decode
+        assert decode is not None
+        if isinstance(q, tuple):
+            q = torch.cat(q, dim=-1)
+        query = q.unsqueeze(1).contiguous()
+        cache = kv_c_and_k_pe_cache.view(torch.float8_e5m2).unsqueeze(-2)
+        output, lse = flash_mla_with_kvcache_quantization(
+            q=query,
+            k_cache=cache,
+            block_table=decode.block_table,
+            cache_seqlens=decode.seq_lens,
+            head_dim_v=self.kv_lora_rank,
+            tile_scheduler_metadata=decode.tile_scheduler_metadata,
+            num_splits=decode.num_splits,
+            softmax_scale=self.scale,
+            causal=True,
+            k_scale=layer._k_scale.reshape(1),
+            kv_cache_dtype=self.kv_cache_dtype,
+        )
+        return output.squeeze(1), lse.squeeze(-1)
+
+
+class HcuDenseFlashMLABackend(FlashMLABackend):
+    supported_dtypes = [torch.bfloat16]
+    supported_kv_cache_dtypes = ['fp8_e5m2']
+
+    @staticmethod
+    def get_supported_head_sizes():
+        return [576]
+
+    @staticmethod
+    def get_builder_cls():
+        return DenseMetadataBuilder
+
+    @staticmethod
+    def get_impl_cls():
+        return DenseE5M2Impl
+
+    @classmethod
+    def supports_combination(
+        cls, head_size, dtype, kv_cache_dtype, block_size, use_mla, has_sink,
+        use_sparse, use_mm_prefix, device_capability,
+    ):
+        return None
