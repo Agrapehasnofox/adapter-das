@@ -448,3 +448,10 @@ defaults and parameter kinds; accept only the audited optional tail, reject
 unknown/required additions, and keep public backend ownership and kill switches.
 Run both signature negatives and the real BF16/packed-FP8 changed-input Graph
 checks; an ABI repair does not qualify a GLM/HY4 model or its accuracy.
+
+For Core DSA consumers, trace direct free-function calls as well as CustomOp
+instances. An OOT class does not cover a bypassing fused attention method.
+Bind only a private consumer namespace at construction, retain the original
+capture decorator and Core top-k/metadata, and reject foreign consumers. Check
+actual paged-provider signatures: the official Triton launcher has no vendor
+cache_layout keyword. Test native prefill, ragged MTP and changed-input Graph.
