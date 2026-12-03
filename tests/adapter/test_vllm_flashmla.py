@@ -391,6 +391,25 @@ def test_dense_e5m2_flattens_mtp_as_single_query_rows(query_len, expected_length
     assert blocks.is_contiguous()
 
 
+def test_dense_e5m2_keeps_queries_unquantized(monkeypatch):
+    from vllm.model_executor.layers.attention import mla_attention
+
+    from hcu_adapter.kernels.vllm_dense_flashmla_dtk import DenseE5M2Impl
+
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1)
+    )
+    monkeypatch.setattr(mla_attention, 'get_current_vllm_config', lambda: config)
+    impl = DenseE5M2Impl(
+        num_heads=16, head_size=576, scale=0.125, num_kv_heads=1,
+        alibi_slopes=None, sliding_window=None, kv_cache_dtype='fp8_e5m2',
+        logits_soft_cap=None, attn_type='decoder', kv_sharing_target_layer_name=None,
+        q_lora_rank=1536, kv_lora_rank=512, qk_nope_head_dim=128,
+        qk_rope_head_dim=64, qk_head_dim=192, v_head_dim=128, kv_b_proj=None,
+    )
+    assert impl.supports_quant_query_input is False
+
+
 def test_dense_e5m2_cache_graph_updates_and_reads_prefix():
     import torch
 

@@ -157,6 +157,11 @@ class DenseE5M2Impl(MLACommonImpl[MLACommonMetadata[DenseDecodeMetadata]]):
     supports_pcp = False
     can_return_lse_for_decode = True
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # The DTK dense E5M2 kernel quantizes the cache and takes BF16 queries.
+        self.supports_quant_query_input = False
+
     def do_kv_cache_update(
         self, kv_c_normed, k_pe, kv_cache, slot_mapping,
         kv_cache_dtype, k_scale, skip_scale=False,
