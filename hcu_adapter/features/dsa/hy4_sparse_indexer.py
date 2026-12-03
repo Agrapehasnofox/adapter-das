@@ -246,10 +246,13 @@ def make_paged(provider, layout=None):
     parameters = inspect.signature(provider).parameters
     takes_layout = 'cache_layout' in parameters or any(
         p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values())
-    if not takes_layout and tuple(parameters) != (
-            'q_fp8', 'kv_cache_fp8', 'weights', 'context_lens',
-            'block_tables', 'max_model_len'):
-        raise RuntimeError('HCU paged MQA provider ABI is unsupported')
+    # Main supports legacy fixed-NORMAL providers with positional aliases.
+    # Validate the actual call shape, rather than requiring parameter names.
+    try:
+        inspect.signature(provider).bind(
+            *([None] * 6), **({'cache_layout': 'NORMAL'} if takes_layout else {}))
+    except TypeError as error:
+        raise RuntimeError('HCU paged MQA provider ABI is unsupported') from error
     def paged(q, kv_cache, weights, context_lens, block_tables,
               schedule_metadata, max_model_len, indices=None):
         if q[1] is not None or indices is not None:
