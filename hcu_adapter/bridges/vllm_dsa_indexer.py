@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Bind a DSA attention consumer to the existing non-MX HCU indexer body."""
 import inspect
-import logging
 from types import MethodType
 
 
@@ -42,7 +41,8 @@ def bind_attention_indexer(layer, config):
     wrapped = eager_break_during_capture(private_body)
     wrapped._hcu_dsa_indexer_bound = True
     layer._sparse_indexer_and_attn = MethodType(wrapped, layer)
-    logging.getLogger('vllm.hcu.dsa').info(
+    from vllm.logger import init_logger
+    init_logger('vllm.hcu.dsa').info_once(
         'HCU DSA indexer: Core body/top-k + bounded native prefill + '
         'official Triton paged decode/MTP; no DeepGEMM alias replacement')
     return True

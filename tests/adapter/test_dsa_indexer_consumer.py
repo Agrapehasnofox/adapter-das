@@ -79,3 +79,19 @@ def test_official_paged_signature_receives_no_vendor_only_keyword():
 def test_unknown_paged_provider_signature_is_rejected():
     with pytest.raises(RuntimeError,match="ABI"):
         provider.make_paged(lambda q,cache:None)
+
+def test_successful_bindings_log_once_per_process(monkeypatch, caplog):
+    import logging
+    from vllm.logger import init_logger, _print_info_once
+    _print_info_once.cache_clear()
+    monkeypatch.setattr(host, 'detect_hcu', lambda: NS(detected=True, architecture='gfx938'))
+    monkeypatch.setattr(provider, 'get_operator', lambda cfg: lambda *a, **kw: None)
+    logger = init_logger('vllm.hcu.dsa')
+    with caplog.at_level(logging.INFO, logger='vllm.hcu.dsa'):
+        with monkeypatch.context() as scoped:
+            scoped.setattr(logger, 'propagate', True)
+            assert bridge.bind_attention_indexer(layer(), config())
+            assert bridge.bind_attention_indexer(layer(), config())
+    messages = [r for r in caplog.records if r.name == 'vllm.hcu.dsa' and 'HCU DSA indexer:' in r.message]
+    assert len(messages) == 1
+    _print_info_once.cache_clear()
