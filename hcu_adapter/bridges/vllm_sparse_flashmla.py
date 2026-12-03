@@ -120,8 +120,15 @@ def configure_cache_dtype(vllm_config):
     backend = getattr(attention, 'backend', None)
     cache = getattr(vllm_config, 'cache_config', None)
     dtype = getattr(cache, 'cache_dtype', None)
-    if (getattr(backend, 'name', backend) != 'FLASHMLA_SPARSE'
-            or dtype not in ('fp8', 'fp8_e4m3')):
+    if getattr(backend, 'name', backend) != 'FLASHMLA_SPARSE':
+        return
+    if dtype == 'fp8_e5m2':
+        # Core would otherwise canonicalize E5M2 to the packed DS-MLA layout.
+        # The vendor sparse reader interprets its NoPE bytes as E4M3.
+        raise ValueError(
+            'HCU FLASHMLA_SPARSE does not support fp8_e5m2 KV cache; '
+            'fp8_ds_mla uses a different encoding')
+    if dtype not in ('fp8', 'fp8_e4m3'):
         return
     require_available()
     from vllm.model_executor.layers.attention.mla_attention import (
