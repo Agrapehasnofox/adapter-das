@@ -197,6 +197,7 @@
   "tests/adapter/test_vllm_flashmla_decode.py": "no card: every test skips without a device",
   "tests/adapter/test_vllm_fp4_indexer_default.py": "no card: every test skips without a device",
   "tests/adapter/test_vllm_fp8_bridge.py": "no card: every test skips without a device",
+  "tests/adapter/test_vllm_glm_flashmla.py": "no card: every test skips without a device",
   "tests/adapter/test_vllm_input_quant_int8_lightop.py": "no card: every test skips without a device",
   "tests/adapter/test_vllm_input_quant_lightop.py": "no card: every test skips without a device",
   "tests/adapter/test_vllm_kv_cache.py": "no card: every test skips without a device",
