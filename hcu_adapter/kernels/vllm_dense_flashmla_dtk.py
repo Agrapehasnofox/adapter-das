@@ -3,6 +3,7 @@
 """DTK dense E5M2 FlashMLA for the vLLM 0.33 ROCm backend registry."""
 
 from dataclasses import dataclass
+from functools import wraps
 
 import torch
 
@@ -20,12 +21,18 @@ from vllm.model_executor.layers.attention.mla_attention import (
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.attention.backends.mla.flashmla import FlashMLABackend
 
+from hcu_adapter.kernels.vllm_dense_e5m2_cache_triton import (
+    gather_dense_e5m2,
+    store_dense_e5m2,
+)
+
 BACKEND = (
     'hcu_adapter.kernels.vllm_dense_flashmla_dtk.HcuDenseFlashMLABackend'
 )
 
 
 def register_backend():
+    from vllm import _custom_ops
     from vllm.v1.attention.backends import registry
 
     backend = registry.AttentionBackendEnum.FLASHMLA
@@ -34,6 +41,28 @@ def register_backend():
             raise RuntimeError('FLASHMLA already has a different backend owner')
         return
     registry.register_backend(backend, BACKEND)
+    _custom_ops.gather_and_maybe_dequant_cache = wrap_dense_prefix_gather(
+        _custom_ops.gather_and_maybe_dequant_cache
+    )
+
+
+def wrap_dense_prefix_gather(stock_gather):
+    # MLACommonImpl calls this shared op for hydrated prefix chunks.
+    @wraps(stock_gather)
+    def gather(src_cache, dst, block_table, cu_seq_lens, token_to_seq,
+               num_tokens, kv_cache_dtype, scale, seq_starts=None):
+        if (kv_cache_dtype == 'fp8_e5m2' and src_cache.ndim == 3
+                and src_cache.size(-1) == 576 and dst.dtype == torch.bfloat16):
+            return gather_dense_e5m2(
+                src_cache, dst, block_table, cu_seq_lens, token_to_seq,
+                num_tokens, scale, seq_starts,
+            )
+        return stock_gather(
+            src_cache, dst, block_table, cu_seq_lens, token_to_seq,
+            num_tokens, kv_cache_dtype, scale, seq_starts,
+        )
+
+    return gather
 
 
 def expand_decode_rows(block_table, seq_lens, query_len):
@@ -57,6 +86,11 @@ class DenseMetadataBuilder(
 ):
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
     query_len_support = QueryLenSupport.UNIFORM
+
+    @staticmethod
+    def determine_prefill_query_data_type(vllm_config, model_dtype):
+        # The ROCm FP8 prefill path assumes the platform's E4M3 format.
+        return model_dtype
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(
@@ -122,6 +156,14 @@ class DenseE5M2Impl(MLACommonImpl[MLACommonMetadata[DenseDecodeMetadata]]):
     supports_dcp = False
     supports_pcp = False
     can_return_lse_for_decode = True
+
+    def do_kv_cache_update(
+        self, kv_c_normed, k_pe, kv_cache, slot_mapping,
+        kv_cache_dtype, k_scale, skip_scale=False,
+    ):
+        store_dense_e5m2(
+            kv_c_normed, k_pe, kv_cache, slot_mapping, k_scale, skip_scale,
+        )
 
     def forward_mqa(self, q, kv_c_and_k_pe_cache, attn_metadata, layer):
         decode = attn_metadata.decode

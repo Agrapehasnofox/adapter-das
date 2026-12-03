@@ -389,3 +389,61 @@ def test_dense_e5m2_flattens_mtp_as_single_query_rows(query_len, expected_length
     assert blocks.tolist() == [[10, 11]] * query_len + [[20, 21]] * query_len
     assert lengths.dtype == seq_lens.dtype
     assert blocks.is_contiguous()
+
+
+def test_dense_e5m2_cache_graph_updates_and_reads_prefix():
+    import torch
+
+    if not torch.cuda.is_available() or not torch.version.hip:
+        pytest.skip('requires DTK ROCm')
+    device = torch.device('cuda')
+    if not torch.cuda.get_device_properties(device).gcnArchName.startswith('gfx936'):
+        pytest.skip('covers the gfx936 FlashMLA backend')
+
+    from hcu_adapter.kernels.vllm_dense_e5m2_cache_triton import (
+        gather_dense_e5m2,
+        store_dense_e5m2,
+    )
+
+    torch.manual_seed(39)
+    nope = torch.randn((4, 1024), device=device, dtype=torch.bfloat16)[:, ::2]
+    rope = torch.randn((4, 1, 128), device=device, dtype=torch.bfloat16)[:, :, ::2]
+    nope[0, 0] = 40000
+    cache = torch.zeros((3, 64, 584), device=device, dtype=torch.uint8)[..., :576]
+    output = torch.empty((3, 584), device=device, dtype=torch.bfloat16)[:, :576]
+    slots = torch.tensor([63, -1, 64, 128], device=device, dtype=torch.int64)
+    scale = torch.tensor([0.25], device=device)
+    pages = torch.tensor([[0, 1], [2, 0]], device=device, dtype=torch.int32)
+    cu_lens = torch.tensor([0, 2, 3], device=device, dtype=torch.int32)
+    token_to_seq = torch.tensor([0, 0, 1], device=device, dtype=torch.int32)
+    starts = torch.tensor([63, 0], device=device, dtype=torch.int32)
+
+    def cache_io():
+        store_dense_e5m2(nope, rope, cache, slots, scale)
+        gather_dense_e5m2(cache, output, pages, cu_lens, token_to_seq, 3, scale, starts)
+
+    def check():
+        reference = torch.zeros_like(cache)
+        for index, slot in enumerate(slots.tolist()):
+            if slot >= 0:
+                row = torch.cat((nope[index], rope[index, 0])).float() / scale
+                reference[slot // 64, slot % 64] = (
+                    row.clamp(-57344, 57344).to(torch.float8_e5m2).view(torch.uint8)
+                )
+        assert torch.equal(cache, reference)
+        ref_fp8 = reference.view(torch.float8_e5m2)
+        values = torch.stack(
+            (ref_fp8[0, 63].float(), ref_fp8[1, 0].float(), ref_fp8[2, 0].float())
+        )
+        torch.testing.assert_close(output, (values * scale).to(output.dtype), rtol=0, atol=0)
+
+    cache_io()
+    check()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        cache_io()
+    slots[1] = 65
+    scale.fill_(0.5)
+    graph.replay()
+    check()
