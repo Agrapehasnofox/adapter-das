@@ -8,6 +8,7 @@ drive it in fresh interpreters against a throwaway package on disk, with
 ``importlib.import_module`` forbidden after the watch is registered, so no
 test can pass through the old path by accident. CPU only.
 """
+import ast
 import subprocess
 import sys
 import textwrap
@@ -147,3 +148,40 @@ def test_reset_removes_the_finder_and_pending_watches():
     assert post_import._FINDER is None
     assert post_import._FINDER not in sys.meta_path
     assert post_import._PENDING == {}
+
+
+def test_the_adapter_package_no_longer_swaps_import_module():
+    # The pattern this helper replaced must not come back: a site that waits
+    # for its module to come through importlib.import_module never sees a
+    # plain `import`. Watch the import through on_module_loaded instead.
+    package = Path(_ADAPTER_ROOT) / "hcu_adapter"
+    offenders = []
+    for path in sorted(package.rglob("*.py")):
+        tree = ast.parse(path.read_bytes(), str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                targets = node.targets
+            elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+                targets = [node.target]
+            else:
+                targets = []
+            swapped = any(
+                isinstance(t, ast.Attribute) and t.attr == "import_module"
+                for t in targets
+            )
+            if (
+                isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id == "setattr" and len(node.args) >= 2
+                and isinstance(node.args[1], ast.Constant)
+                and node.args[1].value == "import_module"
+            ):
+                swapped = True
+            if swapped:
+                offenders.append(
+                    "%s:%d" % (path.relative_to(package.parent).as_posix(), node.lineno)
+                )
+    assert not offenders, (
+        "importlib.import_module swapped at:\n  " + "\n  ".join(offenders)
+        + "\nA hook armed this way never fires for a plain `import` statement;"
+        " use hcu_adapter.infra.post_import.on_module_loaded."
+    )

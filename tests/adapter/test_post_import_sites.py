@@ -3,12 +3,13 @@
 """Every adapter site that patches a sglang class "when it is imported" arms
 on a plain ``import`` statement -- the only way launch_server loads modules.
 
-Until 2026-12-03 three sites armed by replacing ``importlib.import_module``
-and waiting for their module to come through it. ``import`` statements
-resolve through ``__import__`` and never call it, so on real launches the
-native-ops serve gate never armed (L2 on the v1.0.0 tree "passed" with no
-native op registered), and the model-env backstop and the state-snapshot
-probe stayed unarmed.
+Until 2026-12-03 four sites armed by replacing ``importlib.import_module`` and
+waiting for their module to come through it. ``import`` statements resolve
+through ``__import__`` and never call it, so on real launches the native-ops
+serve gate never armed (L2 on the v1.0.0 tree "passed" with no native op
+registered), the model-env backstop and the state-snapshot probe stayed
+unarmed, and the layer-dump bridge only worked where sglang's model registry
+happened to call ``import_module``.
 
 Each test runs a fresh interpreter: a fake ``sglang`` package on disk, the
 adapter from the repo, the site installed, then -- only after
@@ -181,5 +182,48 @@ def test_state_snapshot_arms_on_a_plain_import(tmp_path, loaded_first):
             assert len(records) == 1 and '"clear_witness"' in records[0], records
         """,
         env={"HCU_STATE_SNAPSHOT_PATH": str(tmp_path / "snap.jsonl")},
+        loaded_first=loaded_first,
+    )
+
+
+_DUMP = {
+    "sglang/__init__.py": "",
+    "sglang/srt/__init__.py": "",
+    "sglang/srt/models/__init__.py": "",
+    "sglang/srt/models/glm4_moe.py": """
+        class GlmMoeDsaForCausalLM:
+            def __init__(self):
+                self.model = None
+    """,
+    "sglang/srt/models/glm5_next.py": """
+        class Glm5NextForCausalLM:
+            def __init__(self):
+                self.model = None
+    """,
+}
+_IMPORT_DUMP_TARGETS = """
+    import sglang.srt.models.glm4_moe as g4
+    import sglang.srt.models.glm5_next as g5
+"""
+
+
+@pytest.mark.parametrize("loaded_first", [False, True])
+def test_layer_dump_arms_on_a_plain_import(tmp_path, loaded_first):
+    # glm5_next arrives through a plain `import` inside glm5_next_nextn.py
+    # when the draft model loads first; both targets must be patched.
+    _run(
+        tmp_path, _DUMP,
+        site="""
+            from hcu_adapter.bridges import sglang_layer_dump
+            sglang_layer_dump.install()
+        """,
+        imports=_IMPORT_DUMP_TARGETS,
+        checks="""
+            assert g4._hcu_dump_patched is True, "glm4_moe not patched"
+            assert g5._hcu_dump_patched is True, "glm5_next not patched"
+            assert g4.GlmMoeDsaForCausalLM().model is None  # wrapped init still builds
+            assert g5.Glm5NextForCausalLM().model is None
+        """,
+        env={"HCU_DUMP_LAYERS": "1"},
         loaded_first=loaded_first,
     )
